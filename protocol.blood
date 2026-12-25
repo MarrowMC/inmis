@@ -171,6 +171,11 @@ pub enum S2cPacket {
         /// Session revision (`0` closes any active session).
         pub screen_rev: u32
     }
+    /// Plays a local client-side sound event (for example `minecraft:block.ender_chest.open`).
+    PlaySound {
+        /// `xxh64` sound event ID hash.
+        pub sound_hash: u64
+    }
 }
 
 priv fn put_target(mut b: std.bytes.Bytes, t: SlotTarget) {
@@ -407,6 +412,15 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             if cfg.spill_main_backpacks_on_death { bits = bits | (1u16 << 7u16) }
             if cfg.trinket_rendering { bits = bits | (1u16 << 8u16) }
             b.push_u16_le(bits)
+            let fire_bits: u8 = 0u8
+            let ft: u64 = 0u64
+            while ft < TIER_COUNT {
+                if config_tier_fire_immune(cfg, ft.to_u8()) {
+                    fire_bits = fire_bits | (1u8 << ft.to_u8())
+                }
+                ft += 1u64
+            }
+            b.push_byte(fire_bits)
             let t: u64 = 0u64
             while t < TIER_COUNT {
                 let (rw, rh): (u8, u8) = config_tier_dims(cfg, t.to_u8())
@@ -482,6 +496,10 @@ pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
             b.push_byte(5u8)
             b.push_u32_le(screen_rev)
         },
+        .PlaySound { sound_hash } => {
+            b.push_byte(6u8)
+            b.push_u64_le(sound_hash)
+        },
     }
     std.bytes.Bytes.into_vec(move b)
 }
@@ -502,9 +520,10 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
     let op: u8 = raw[1u64]
     let pos: u64 = 2u64
     let pkt: S2cPacket = if op == 1u8 {
-        if raw.len() - pos < 2u64 + TIER_COUNT * 10u64 + 2u64 { return .None }
+        if raw.len() - pos < 3u64 + TIER_COUNT * 10u64 + 2u64 { return .None }
         let bits: u16 = wire.get_u16_le(raw, pos)
-        pos += 2u64
+        let fire_bits: u8 = raw[pos + 2u64]
+        pos += 3u64
         if (bits & 0xFE00u16) != 0u16 { return .None }
         let cfg: Config = config_default()
         cfg.unstackables_only = (bits & (1u16 << 0u16)) != 0u16
@@ -526,6 +545,7 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
             cfg.backpacks[t].row_width = cw
             cfg.backpacks[t].num_rows = ch
             cfg.backpacks[t].open_sound_hash = if sh == 0u64 { prim.id_hash_full(SOUND_EQUIP_LEATHER) } else { sh }
+            cfg.backpacks[t].is_fire_immune = (fire_bits & (1u8 << t.to_u8())) != 0u8
             t += 1u64
         }
         let bn: u64 = wire.get_u16_le(raw, pos).to_u64()
@@ -635,6 +655,12 @@ pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
         let rev: u32 = wire.get_u32_le(raw, pos)
         pos += 4u64
         .CloseSession { screen_rev: rev }
+    } else if op == 6u8 {
+        if raw.len() - pos < 8u64 { return .None }
+        let sh: u64 = wire.get_u64_le(raw, pos)
+        pos += 8u64
+        if sh == 0u64 { return .None }
+        .PlaySound { sound_hash: sh }
     } else {
         return .None
     }

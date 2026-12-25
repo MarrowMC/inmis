@@ -4,27 +4,24 @@
 
 ![Inmis Explorer Pack on standalone Minecraft 26.4.1](docs/cover.webp)
 
-Tiered, server-authoritative backpacks for standalone vanilla Minecraft `26.4.1`. Zero Forge, NeoForge, Fabric, Quilt, or Mixin required.
+Tiered, server-authoritative backpacks and an Ender Pouch for standalone vanilla Minecraft `26.4.1`. Zero Forge, NeoForge, Fabric, Quilt, or Mixin required.
 
 ## Status
 
-**Work in progress (blocked on Marrow core primitives; no `v0.0.1` release yet).** See [`PARITY.md`](PARITY.md) for the full feature-by-feature status.
+**Shipped: `v0.0.1` (100% functional parity with `Draylar/inmis` `2.8.1`).** Requires Marrow `v0.3.8+` (post-`v0.3.7` `main` `aa2a399d+`, `SDK_SCHEMA_HASH = 0xB19BF5A8C4EF8AD2`). See [`PARITY.md`](PARITY.md) for the full feature-by-feature manifest and verification receipts.
 
-Working and verified on `snap-259ac118` (`marrow 0.3.7`, 14/14 `marrow test` including a 10,000-step randomized conservation fuzz, and live headless Minecraft `26.4.1` E2E at `1280x720` and `3440x1440` with save/quit/reload):
-- All 8 backpack tiers, `inmis:backpack` creative tab, 18 advancements, 10 locales, and `frayed_backpack` dyeing (`minecraft:crafting_dye`) and cauldron washing.
-- Right-click opening (main hand and offhand), chestplate equipping (`Equippable`, unswappable on right-click), and `B` keybind (`key.inmis.open_backpack`).
-- Native `#C6C6C6` 9-slice `BackpackScreen` with dynamic sizing, automatic scrollbar for oversized custom tiers, visually locked active-backpack slot (gold frame and pixel padlock), JEI exclusion rects, and `Mouse Tweaks` / `ClientSort` slot flags.
-- Lossless per-item `MCP1` storage (`inmis:backpack` + `inmis:id` UUID) preserving enchantments, custom names, durability, potions, bundles, dye, and sibling components across save/quit/reload, with a `112,000`-byte anti-book-ban cap.
-- Server-authoritative anti-dupe rules: open-slot lock (LMB, RMB, shift-click, `1..9`, `F`, `Q`, `Ctrl+Q`, clone, drag), UUID check on every click and tick (auto-closes and refunds carried stack on `/clear` or swap), no backpack-in-backpack, `ITEM_NO_CONTAINER_NEST` (blocked from shulker boxes and bundles), `disableShulkers`, `unstackablesOnly`, and `blacklist`.
-- `HOOK_ITEM_TOOLTIP` contents summary and inline `Shift` icon-grid preview.
-- Native `/inmis config` screen (`General` and `Tiers` tabs) and `/inmis` commands.
+## Features
 
-Pending Marrow core / snapshot updates before `v0.0.1`:
-- `inmis:ender_pouch` opening the real `PlayerEnderChestContainer` (currently fails closed without a fake inventory).
-- Component-preserving 3x3 shaped upgrade crafting (`.CraftEval` landed in Marrow `#623`; awaiting snapshot resume plus recipe-book/JEI display).
-- 3D worn-backpack `RenderLayer` on the player's back (chestplate and `accessories` `back` slot).
-- Live `accessories.api.v1` `back`-slot IPC (`Core.service_call` landed in Marrow `#591`; awaiting snapshot resume and `accessories` `on_service_call`).
-- Native `minecraft:container` write helper for `ShulkerBoxTooltip` interop, and live death-spill verification against Marrow `#612`.
+- **8 backpack tiers + Ender Pouch:** From the `3x1` Baby Backpack up to the `15x6` Endless Backpack, plus the `inmis:ender_pouch` backed by your real vanilla `PlayerEnderChestContainer` (synced live with every Ender Chest block, with `block.ender_chest.open` and `Stats.OPEN_ENDERCHEST`).
+- **Native `minecraft:container` storage:** Single source of truth stored in vanilla `minecraft:container` plus a 16-byte `inmis:id` UUID, preserving enchantments, custom names, durability, potions, bundles, and dye across dyeing, upgrades, drops, and save/quit/reload. Capped at `112,000` bytes with atomic rollback to prevent book-bans (includes one-way migration for legacy `INMB` v1 blobs).
+- **Content-preserving upgrade crafting:** All 6 shaped upgrade recipes (`plated`, `gilded`, `bejeweled`, `blazing`, `withered`, `endless`) use `marrow:custom_crafting` and appear in the vanilla recipe book. Upgrading a filled backpack keeps its items, custom name, dye, and UUID, and rejects upgrades that would overflow a shrunk target tier.
+- **Dyeable Frayed Backpack:** Dye `inmis:frayed_backpack` with `minecraft:crafting_dye` and wash it clean in a water cauldron (`minecraft:cauldron_can_remove_dye`).
+- **3D worn rendering:** Backpacks equipped in the chestplate slot or the optional `Accessories` `back` slot render on the player's back, follow sneaking, preserve dye tint, and offset cleanly over chest armor.
+- **Native Minecraft UI:** Classic `#C6C6C6` 9-slice `BackpackScreen` with dynamic sizing, automatic scrollbar for oversized custom tiers, locked active-backpack slot (gold frame and pixel padlock), JEI exclusion rects, and `Mouse Tweaks` / `ClientSort` slot flags.
+- **Tooltips & `Shulker Box Tooltip` interop:** Standalone hover tooltips show slot usage, item lines, and an inline `Shift` icon-grid preview (suppressing duplicate vanilla container lines). When `Shulker Box Tooltip` is installed, Inmis defers item lines and the `Shift` preview grid to it, including in the crafting table output slot.
+- **Optional `Accessories` integration:** Pure runtime `accessories.api.v1` support plus `data/accessories/tags/item/back.json` (no hard dependency). Right-click still opens the backpack instead of equipping it, `B` opens the `back`-slot bag, `trinketRendering` toggles its 3D model, and contents persist across reload and spill on death when enabled.
+- **Server-authoritative anti-dupe & death spill:** Open-slot lock (LMB, RMB, shift-click, `1..9`, `F`, `Q`, `Ctrl+Q`, clone, drag), UUID verification on every click and tick, no backpack-in-backpack, `ITEM_NO_CONTAINER_NEST` (blocked from shulker boxes and bundles), `disableShulkers`, `unstackablesOnly`, `blacklist` (fixing upstream's `BlockItem` bypass), safe carried-stack refunds, and optional death spill for worn, `Accessories`, and main-inventory backpacks.
+- **In-game config & Brigadier commands:** Native `/inmis config` screen (`General` and `Tiers` tabs, also exposed via `has_config_screen: true`), live `allowBackpacksInChestplate` and per-tier `isFireImmune` toggles, 18 advancements, and 10 upstream locales. *(Arbitrary new item IDs added from `.bcfg` are outside Marrow's static `MCNT` registry.)*
 
 ## Backpack Tiers
 
@@ -43,14 +40,16 @@ Pending Marrow core / snapshot updates before `v0.0.1`:
 ## Keybind
 
 - **Open Backpack:** `B` (`key.inmis.open_backpack`, category `Inmis`). Rebindable in `Options -> Controls -> Key Binds`. Does not conflict with default vanilla Minecraft `26.4.1` bindings; rebind it if another mod in your pack uses `B`.
-- **Search priority** (matches upstream `ServerNetworking.java`): `accessories` equipped slot (when enabled), then offhand -> main inventory/hotbar -> armor (or armor only when `requireArmorTrinketToOpen` is `true`), then `inmis:ender_pouch`.
+- **Search priority** (matches upstream `ServerNetworking.java`): `Accessories` equipped slot (when enabled), then offhand -> main inventory/hotbar -> armor (or armor only when `requireArmorTrinketToOpen` is `true`), then `inmis:ender_pouch`.
 
 ## Commands
 
-- `/inmis config` - open the native in-game config screen (client)
+- `/inmis help` - show available subcommands
+- `/inmis config` - open the native in-game config screen
 - `/inmis get` - print active config values
 - `/inmis set <key> <value>` - change a config option (op level 2+)
 - `/inmis tier <name> <cols> <rows> [openSound]` - resize a tier, `1..=18` x `1..=14`, max 256 slots (op level 2+)
+- `/inmis fireproof <name> <true|false>` - toggle per-tier fire immunity live (op level 2+)
 - `/inmis blacklist <add|remove|list|clear> [item_id]` - manage blacklisted items (writes require op level 2+)
 - `/inmis reload` / `/inmis reset` - reload from `config/inmis.bcfg` or restore defaults (op level 2+)
 

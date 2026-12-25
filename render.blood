@@ -1,0 +1,263 @@
+namespace inmis
+
+// Client-side retained 3D bone-attached worn-backpack rendering matching
+// upstream `BackpackFeature` (chestplate slot) and `TrinketBackpackRenderer`
+// (`accessories` `back` slot, gated by `trinketRendering`, honoring slot
+// visibility and cosmetic overrides).
+//
+// `Mc264Wearables` applies `HumanoidModel.body.translateAndRotate(poseStack)`
+// first (so sneaking, swimming, crawling, elytra, riding, and `InventoryScreen`
+// / `AccessoriesScreen` paper-doll previews follow the torso automatically),
+// then `translate(tx, ty, tz)` followed by `rotateX(rx)`, `rotateY(ry)`,
+// `rotateZ(rz)`, and `scale(sx, sy, sz)`.
+// Upstream does `R_x(180) * T(0, -0.2, -0.25)` which equals `T(0, +0.2, +0.25) * R_x(180)`.
+
+/// Vertical offset from `HumanoidModel.body` pivot (neck) in blocks (`+Y` is down).
+pub const WORN_BAG_TY: f32 = 0.36f32
+
+/// Depth offset behind `HumanoidModel.body` pivot in blocks (`+Z` is behind the player; back face is `0.125`).
+pub const WORN_BAG_TZ: f32 = 0.17f32
+
+/// Extra depth offset when a player wears a backpack in both chestplate and `accessories` `back` slot.
+pub const WORN_BAG_STACK_DZ: f32 = 0.06f32
+
+/// Extra depth offset when a player wears a non-backpack chestplate alongside an `accessories` backpack.
+pub const WORN_BAG_ARMOR_DZ: f32 = 0.05f32
+
+/// Uniform scale applied to the `ItemDisplayContext.FIXED` backpack sprite on the player's back.
+pub const WORN_BAG_SCALE: f32 = 0.85f32
+
+/// Maximum tracked players in `WornRenderCache`.
+pub const MAX_WORN_PLAYERS: u64 = 256u64
+
+/// Cached snapshot of the backpacks currently submitted to `Gpu.entity_attachments_set` for one player.
+@derive(Copy, Eq)
+pub struct WornBagKey {
+    /// Player entity ID.
+    pub player_id: u32
+    /// `true` if a non-backpack chestplate is worn (shifts accessory backpack slightly outward).
+    pub has_chest_armor: bool
+    /// Chestplate backpack `item_hash` (`0` when none).
+    pub chest_hash: u64
+    /// Chestplate backpack `meta_id`.
+    pub chest_meta: u32
+    /// `accessories` visible backpack `item_hash` (`0` when none).
+    pub acc_hash: u64
+    /// `accessories` visible backpack `meta_id`.
+    pub acc_meta: u32
+}
+
+/// Client-side dirty cache so `Gpu.entity_attachments_set` is only called when worn backpacks change.
+pub struct WornRenderCache {
+    /// Active per-player attachment snapshots.
+    pub entries: Vec<WornBagKey>
+}
+
+/// Creates an empty `WornRenderCache`.
+pub fn worn_render_cache_new() -> WornRenderCache {
+    WornRenderCache { entries: Vec.new<WornBagKey>() }
+}
+
+/// Builds one `ATTACH_BONE_BODY` `EntityAttachment` for a worn Inmis backpack.
+@budget(max_heap_allocs: 0)
+pub fn make_backpack_attachment(item_hash: u64, meta_id: u32, tz_extra: f32) -> marrow.EntityAttachment {
+    let a: marrow.EntityAttachment = marrow.entity_attachment_default()
+    a.bone = marrow.ATTACH_BONE_BODY
+    a.kind = marrow.ATTACH_KIND_ITEM
+    a.display_ctx = marrow.DISPLAY_CTX_FIXED
+    a.flags = 0u8
+    a.item_hash = item_hash
+    a.meta_id = if meta_id == META_ID_INVALID { 0u32 } else { meta_id }
+    a.tx = 0.0f32
+    a.ty = WORN_BAG_TY
+    a.tz = WORN_BAG_TZ + tz_extra
+    a.rx = 180.0f32
+    a.ry = 0.0f32
+    a.rz = 0.0f32
+    a.sx = WORN_BAG_SCALE
+    a.sy = WORN_BAG_SCALE
+    a.sz = WORN_BAG_SCALE
+    a.tint_rgba = 0xFFFF_FFFFu32
+    a
+}
+
+/// Selects the visible `(item_hash, meta_id)` backpack from `accessories.api.v1`
+/// `GetEquipped(include_cosmetics = true)` entries, respecting both the per-slot
+/// `visible` toggle and cosmetic slot overrides (a non-empty cosmetic item on the
+/// same `(slot_hash, index)` replaces the primary item, hiding the primary backpack
+/// if the cosmetic is not a backpack).
+@budget(max_heap_allocs: 0)
+pub fn select_visible_accessory_backpack(hashes: CachedHashes, entries: [AccSlotEntry]) -> Option<(u64, u32)> {
+    // Pass 1: visible cosmetic backpack overrides.
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: AccSlotEntry = entries[i]
+        if e.cosmetic && e.visible && e.count >= 1u32 && is_backpack_hash(hashes, e.item_hash) {
+            let mid: u32 = if e.meta_id == META_ID_INVALID { 0u32 } else { e.meta_id }
+            return .Some((e.item_hash, mid))
+        }
+        i += 1u64
+    }
+    // Pass 2: visible primary backpack whose `(slot_hash, index)` has no non-empty cosmetic override.
+    let j: u64 = 0u64
+    while j < entries.len() {
+        let e: AccSlotEntry = entries[j]
+        if !e.cosmetic && e.visible && e.count >= 1u32 && is_backpack_hash(hashes, e.item_hash) {
+            let overridden: bool = false
+            let k: u64 = 0u64
+            while k < entries.len() {
+                let c: AccSlotEntry = entries[k]
+                if c.cosmetic && c.slot_hash == e.slot_hash && c.index == e.index && c.item_hash != 0u64 && c.count >= 1u32 {
+                    overridden = true
+                    break
+                }
+                k += 1u64
+            }
+            if !overridden {
+                let mid: u32 = if e.meta_id == META_ID_INVALID { 0u32 } else { e.meta_id }
+                return .Some((e.item_hash, mid))
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn worn_cache_find(entries: [WornBagKey], pid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].player_id == pid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn submit_worn_key(k: WornBagKey) needs { marrow.Gpu } {
+    let eid: ai.EntityId = marrow.player_entity(k.player_id)
+    if eid.bits == ai.ENTITY_NULL.bits {
+        return
+    }
+    if k.chest_hash == 0u64 && k.acc_hash == 0u64 {
+        let _ = marrow.Gpu.entity_attachments_clear(eid)
+        return
+    }
+    if k.chest_hash != 0u64 && k.acc_hash != 0u64 {
+        let pair: [marrow.EntityAttachment; 2] = [
+            make_backpack_attachment(k.chest_hash, k.chest_meta, 0.0f32),
+            make_backpack_attachment(k.acc_hash, k.acc_meta, WORN_BAG_STACK_DZ),
+        ]
+        let _ = marrow.Gpu.entity_attachments_set(eid, pair)
+    } else if k.chest_hash != 0u64 {
+        let one: [marrow.EntityAttachment; 1] = [
+            make_backpack_attachment(k.chest_hash, k.chest_meta, 0.0f32),
+        ]
+        let _ = marrow.Gpu.entity_attachments_set(eid, one)
+    } else {
+        let dz: f32 = if k.has_chest_armor { WORN_BAG_ARMOR_DZ } else { 0.0f32 }
+        let one: [marrow.EntityAttachment; 1] = [
+            make_backpack_attachment(k.acc_hash, k.acc_meta, dz),
+        ]
+        let _ = marrow.Gpu.entity_attachments_set(eid, one)
+    }
+}
+
+/// Synchronizes retained 3D worn-backpack attachments for all visible players.
+/// Only invokes `marrow.Gpu` when a player's worn backpack state actually changes.
+pub fn sync_worn_backpacks(
+    mut cache: WornRenderCache,
+    cfg: Config,
+    hashes: CachedHashes,
+) needs { marrow.Core, marrow.WorldRead, marrow.Gpu } {
+    let pids: [u32; 256] = [0u32; 256]
+    let cnt: u32 = marrow.WorldRead.player_list(mut pids)
+    let n: u64 = if cnt.to_u64() < MAX_WORN_PLAYERS { cnt.to_u64() } else { MAX_WORN_PLAYERS }
+    let query_acc: bool = cfg.enable_trinket_compatibility && cfg.trinket_rendering && acc_is_available()
+
+    let next: Vec<WornBagKey> = Vec.with_capacity<WornBagKey>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pid: u32 = pids[i]
+        if pid != 0u32 {
+            let eid: ai.EntityId = marrow.player_entity(pid)
+            let csh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, marrow.ENTITY_ARMOR_CHEST)
+            if marrow.stack_handle_is_empty(csh) {
+                csh = marrow.WorldRead.player_slot_get(pid, SLOT_CHESTPLATE)
+            }
+            let chest_h: u64 = 0u64
+            let chest_m: u32 = 0u32
+            let has_armor: bool = false
+            if !marrow.stack_handle_is_empty(csh) {
+                if is_backpack_hash(hashes, csh.key.bits) {
+                    chest_h = csh.key.bits
+                    let m: u32 = (csh.aux_val & 0xFFFF_FFFFu64).to_u32()
+                    chest_m = if m == META_ID_INVALID { 0u32 } else { m }
+                } else {
+                    has_armor = true
+                }
+            }
+
+            let acc_h: u64 = 0u64
+            let acc_m: u32 = 0u32
+            if query_acc {
+                if marrow.WorldRead.player_uuid(pid) is .Some((uhi, ulo)) {
+                    if uhi != 0u64 || ulo != 0u64 {
+                        let eq: Vec<AccSlotEntry> = acc_get_equipped(uhi, ulo, true)
+                        if select_visible_accessory_backpack(hashes, eq.view_of()) is .Some((ah, am)) {
+                            acc_h = ah
+                            acc_m = am
+                        }
+                    }
+                }
+            }
+
+            let key: WornBagKey = WornBagKey {
+                player_id: pid
+                has_chest_armor: has_armor
+                chest_hash: chest_h
+                chest_meta: chest_m
+                acc_hash: acc_h
+                acc_meta: acc_m
+            }
+            let prev_opt: Option<u64> = worn_cache_find(cache.entries.view_of(), pid)
+            let changed: bool = match prev_opt {
+                .Some(pi) => cache.entries[pi] != key,
+                .None => chest_h != 0u64 || acc_h != 0u64,
+            }
+            if changed {
+                submit_worn_key(key)
+            }
+            if chest_h != 0u64 || acc_h != 0u64 {
+                next.push(key)
+            }
+        }
+        i += 1u64
+    }
+
+    // Clear attachments for any player who disappeared from `player_list`.
+    let oi: u64 = 0u64
+    while oi < cache.entries.len() {
+        let opid: u32 = cache.entries[oi].player_id
+        if worn_cache_find(next.view_of(), opid).is_none() {
+            let still_seen: bool = false
+            let si: u64 = 0u64
+            while si < n {
+                if pids[si] == opid {
+                    still_seen = true
+                    break
+                }
+                si += 1u64
+            }
+            if !still_seen {
+                let oeid: ai.EntityId = marrow.player_entity(opid)
+                if oeid.bits != ai.ENTITY_NULL.bits {
+                    let _ = marrow.Gpu.entity_attachments_clear(oeid)
+                }
+            }
+        }
+        oi += 1u64
+    }
+    cache.entries = move next
+}

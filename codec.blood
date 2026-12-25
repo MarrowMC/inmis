@@ -533,6 +533,31 @@ pub fn effective_bag_rows(row_width: u8, cfg_rows: u8, min_occupied_len: u64) ->
     (r.to_u8(), total)
 }
 
+/// Builds a canonical `MCP1` overlay patch setting only the 16-byte `inmis:id` UUID.
+/// Used alongside `WorldWrite.component_set_container` (native `minecraft:container`).
+pub fn encode_bag_id_overlay_mcp1(uuid: BagUuid) -> Option<Vec<u8>> {
+    if bag_uuid_is_zero(uuid) {
+        return .None
+    }
+    let id_bytes: [u8; 16] = encode_bag_uuid(uuid)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    p.set_key(KEY_BACKPACK_ID, id_bytes)
+    component.encode_patch_checked(p)
+}
+
+/// Strips a legacy `inmis:backpack` (`INMB` v1) entry from `base_mcp1` while setting `inmis:id`
+/// and preserving all other sibling components (used during one-way migration to `minecraft:container`).
+pub fn strip_legacy_inmb_mcp1(base_mcp1: [u8], uuid: BagUuid) -> Option<Vec<u8>> {
+    if bag_uuid_is_zero(uuid) {
+        return .None
+    }
+    let .Some(p) = component.decode_patch(base_mcp1) else { return .None }
+    let _c: bool = p.clear_key(KEY_BACKPACK_COMP)
+    let id_bytes: [u8; 16] = encode_bag_uuid(uuid)
+    p.set_key(KEY_BACKPACK_ID, id_bytes)
+    component.encode_patch_checked(p)
+}
+
 /// Builds a canonical `MCP1` overlay patch setting `inmis:id` and `inmis:backpack`
 /// (suitable for `WorldWrite.component_merge(base_meta_id, overlay)`).
 /// Preserves all sibling components (`custom_name`, `dyed_color`, `enchantments`, `lore`, etc.).
@@ -560,6 +585,7 @@ pub fn build_wiped_bag_mcp1(base_mcp1: [u8]) -> Option<Vec<u8>> {
         return .Some(move out)
     }
     let .Some(p) = component.decode_patch(base_mcp1) else { return .None }
+    let _c0: bool = p.clear_key(component.KEY_CONTAINER)
     let _c1: bool = p.clear_key(KEY_BACKPACK_COMP)
     let _c2: bool = p.clear_key(KEY_BACKPACK_ID)
     component.encode_patch_checked(p)

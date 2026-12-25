@@ -796,3 +796,96 @@ test "fuzz_10000_steps_strict_conservation_and_anti_dupe" {
     }
     assert !bag_a_present
 }
+
+priv fn test_mk_sh(ih: u64) -> marrow.StackHandle {
+    make_stack_handle(ih, 1u32, 0u32)
+}
+
+test "upgrade_recipe_matcher_all_6_tiers_and_rejections" {
+    let h: CachedHashes = cached_hashes_new()
+    let ir: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let au: u64 = prim.id_hash_full("minecraft:gold_ingot")
+    let di: u64 = prim.id_hash_full("minecraft:diamond")
+    let em: u64 = prim.id_hash_full("minecraft:emerald")
+    let ne: u64 = prim.id_hash_full("minecraft:netherite_ingot")
+    let mg: u64 = prim.id_hash_full("minecraft:magma_block")
+    let ns: u64 = prim.id_hash_full("minecraft:nether_star")
+    let ss: u64 = prim.id_hash_full("minecraft:soul_sand")
+    let dh: u64 = prim.id_hash_full("minecraft:dragon_head")
+    let es: u64 = prim.id_hash_full("minecraft:end_stone")
+
+    let g_plated: [marrow.StackHandle; 9] = [test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), make_stack_handle(h.tiers[1u64], 1u32, 55u32), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir)]
+    assert match_upgrade_recipe(h, h.tiers[2u64], 3u8, 3u8, g_plated) == .Some(UpgradeMatch { dst_tier_idx: 2u8, dst_item_hash: h.tiers[2u64], src_meta_id: 55u32 })
+
+    let g_gilded: [marrow.StackHandle; 9] = [test_mk_sh(au), test_mk_sh(au), test_mk_sh(au), test_mk_sh(au), test_mk_sh(h.tiers[2u64]), test_mk_sh(au), test_mk_sh(au), test_mk_sh(au), test_mk_sh(au)]
+    assert match_upgrade_recipe(h, h.tiers[3u64], 3u8, 3u8, g_gilded).is_some()
+
+    let g_bej: [marrow.StackHandle; 9] = [test_mk_sh(di), test_mk_sh(em), test_mk_sh(di), test_mk_sh(em), test_mk_sh(h.tiers[3u64]), test_mk_sh(em), test_mk_sh(di), test_mk_sh(em), test_mk_sh(di)]
+    assert match_upgrade_recipe(h, h.tiers[4u64], 3u8, 3u8, g_bej).is_some()
+
+    let g_blz: [marrow.StackHandle; 9] = [test_mk_sh(ne), test_mk_sh(mg), test_mk_sh(ne), test_mk_sh(mg), test_mk_sh(h.tiers[4u64]), test_mk_sh(mg), test_mk_sh(ne), test_mk_sh(mg), test_mk_sh(ne)]
+    assert match_upgrade_recipe(h, h.tiers[5u64], 3u8, 3u8, g_blz).is_some()
+
+    let g_wit: [marrow.StackHandle; 9] = [test_mk_sh(ss), test_mk_sh(ns), test_mk_sh(ss), test_mk_sh(ss), test_mk_sh(h.tiers[4u64]), test_mk_sh(ss), test_mk_sh(ss), test_mk_sh(ss), test_mk_sh(ss)]
+    assert match_upgrade_recipe(h, h.tiers[6u64], 3u8, 3u8, g_wit).is_some()
+
+    let g_end: [marrow.StackHandle; 9] = [test_mk_sh(es), test_mk_sh(dh), test_mk_sh(es), test_mk_sh(es), test_mk_sh(h.tiers[6u64]), test_mk_sh(es), test_mk_sh(es), test_mk_sh(es), test_mk_sh(es)]
+    assert match_upgrade_recipe(h, h.tiers[7u64], 3u8, 3u8, g_end).is_some()
+
+    // Rejections: wrong size, wrong recipe_hash, wrong ingredient, invalid center meta_id.
+    assert match_upgrade_recipe(h, h.tiers[2u64], 2u8, 2u8, g_plated).is_none()
+    assert match_upgrade_recipe(h, h.tiers[3u64], 3u8, 3u8, g_plated).is_none()
+    let g_bad: [marrow.StackHandle; 9] = [test_mk_sh(ir), test_mk_sh(au), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(h.tiers[1u64]), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir)]
+    assert match_upgrade_recipe(h, h.tiers[2u64], 3u8, 3u8, g_bad).is_none()
+    let g_inv: [marrow.StackHandle; 9] = [test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), make_stack_handle(h.tiers[1u64], 1u32, META_ID_INVALID), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir), test_mk_sh(ir)]
+    assert match_upgrade_recipe(h, h.tiers[2u64], 3u8, 3u8, g_inv).is_none()
+}
+
+test "worn_backpack_attachment_and_accessory_visibility_cosmetic" {
+    let h: CachedHashes = cached_hashes_new()
+    let att: marrow.EntityAttachment = make_backpack_attachment(h.tiers[1u64], 42u32, 0.0f32)
+    assert att.bone == marrow.ATTACH_BONE_BODY
+    assert att.kind == marrow.ATTACH_KIND_ITEM
+    assert att.display_ctx == marrow.DISPLAY_CTX_FIXED
+    assert att.meta_id == 42u32
+    assert att.rx == 180.0f32
+    let enc: [u8; 56] = [0u8; 56]
+    assert marrow.encode_entity_attachment(mut enc, att)
+
+    let back: u64 = acc_back_slot_hash()
+    let prim_vis: AccSlotEntry = AccSlotEntry {
+        slot_hash: back, index: 0u32, cosmetic: false, visible: true,
+        item_hash: h.tiers[2u64], meta_id: 10u32, count: 1u32,
+        damage: 0u32, max_damage: 0u32, comp_id: 0u32, max_stack: 1u16, flags: 0u16, equip_slot: 2u8,
+    }
+    assert select_visible_accessory_backpack(h, [prim_vis]) == .Some((h.tiers[2u64], 10u32))
+
+    // Hidden primary -> None.
+    let prim_hid: AccSlotEntry = prim_vis
+    prim_hid.visible = false
+    assert select_visible_accessory_backpack(h, [prim_hid]).is_none()
+
+    // Cosmetic backpack overrides primary backpack.
+    let cos_bp: AccSlotEntry = prim_vis
+    cos_bp.cosmetic = true
+    cos_bp.item_hash = h.tiers[5u64]
+    cos_bp.meta_id = 99u32
+    assert select_visible_accessory_backpack(h, [prim_vis, cos_bp]) == .Some((h.tiers[5u64], 99u32))
+
+    // Cosmetic non-backpack hides primary backpack on the same slot.
+    let cos_other: AccSlotEntry = prim_vis
+    cos_other.cosmetic = true
+    cos_other.item_hash = prim.id_hash_full("minecraft:elytra")
+    assert select_visible_accessory_backpack(h, [prim_vis, cos_other]).is_none()
+
+    // PlaySound S2C + fire_immune ConfigSync round-trip + /inmis fireproof command.
+    let ps: Vec<u8> = encode_s2c(.PlaySound { sound_hash: h.sound_ender_open })
+    assert decode_s2c(ps.view_of()) is .Some(.PlaySound { .. })
+    let cfg: Config = config_default()
+    let r: CommandReply = eval_inmis_command(mut cfg, "inmis fireproof frayed true", 2u8)
+    assert r.save_and_sync && config_tier_fire_immune(cfg, 1u8)
+    let cs: Vec<u8> = encode_s2c(.ConfigSync { cfg: config_clone(cfg) })
+    let .Some(.ConfigSync { cfg: dcfg }) = decode_s2c(cs.view_of()) else { assert false; return }
+    assert config_tier_fire_immune(dcfg, 1u8) && config_tier_fire_immune(dcfg, 5u8)
+    assert !config_tier_fire_immune(dcfg, 0u8)
+}

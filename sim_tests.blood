@@ -142,8 +142,8 @@ test "simhost_open_store_two_independent_bags_and_spoofed_c2s" {
         sim_fire_use(sim, 1u32, h.tiers[1u64], false)
         let mid_a: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
         let mid_b: u32 = (marrow.WorldRead.player_slot_get(1u32, 1u16).aux_val & 0xFFFF_FFFFu64).to_u32()
-        let da_opt: Option<BagData> = read_bag_data_from_meta(mid_a, h.comp_backpack)
-        let db_opt: Option<BagData> = read_bag_data_from_meta(mid_b, h.comp_backpack)
+        let da_opt: Option<BagData> = read_bag_data_from_meta(mid_a, h)
+        let db_opt: Option<BagData> = read_bag_data_from_meta(mid_b, h)
         assert da_opt.is_some() && db_opt.is_some()
         let da: BagData = da_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
         let db: BagData = db_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
@@ -356,7 +356,7 @@ test "simhost_tooltip_keybind_leave_refund_uuid_swap_and_config_ui" {
         // The replacement bag MUST still have its own empty UUID (not overwritten with 16 diamonds!).
         let after_mid: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
         assert after_mid == other_mid
-        let after_opt: Option<BagData> = read_bag_data_from_meta(after_mid, h.comp_backpack)
+        let after_opt: Option<BagData> = read_bag_data_from_meta(after_mid, h)
         assert after_opt.is_some()
         let after_d: BagData = after_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
         assert after_d.uuid == other_u && after_d.entries.is_empty()
@@ -375,6 +375,132 @@ test "simhost_tooltip_keybind_leave_refund_uuid_swap_and_config_ui" {
         // Player join hook runs cleanly.
         on_player_join()
         on_world_load()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_ender_pouch_native_container_craft_eval_and_subevent_guard" {
+    let sim = marrow.sim_new()
+    sim_setup_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let h: CachedHashes = cached_hashes_new()
+    let h_dia: u64 = prim.id_hash_full("minecraft:diamond")
+    let h_ir: u64 = prim.id_hash_full("minecraft:iron_ingot")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // 1. Ender Pouch opens real VANILLA_MENU_ENDER_CHEST (not a fake MarrowScreen).
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h.ender_pouch, 1u32, 0u32))
+        marrow.sim_set_player_selected_slot(sim, 1u64, 0u32)
+        sim_fire_use(sim, 1u32, h.ender_pouch, false)
+        let menus: Vec<(u32, u8)> = marrow.sim_opened_vanilla_menus(sim)
+        assert menus.len() == 1u64 && menus[0u64] == (1u32, marrow.VANILLA_MENU_ENDER_CHEST)
+        assert !marrow.Ui.gui_screen_open()
+
+        // 2. EV_FLAG_ITEM_CRAFTED sub-event MUST be ignored by on_item_action!
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h.tiers[1u64], 1u32, 0u32))
+        let cev: marrow.EventContext = marrow.event_context_empty()
+        cev.player_id = 1u32
+        cev.face = 255u8
+        cev.item_hash = h.tiers[1u64]
+        cev.flags = marrow.EV_FLAG_ITEM_CRAFTED
+        marrow.sim_set_event_context(sim, cev)
+        on_item_action()
+        assert !marrow.Ui.gui_screen_open()
+
+        // 3. Store 12 diamonds in frayed_backpack -> verify native minecraft:container!
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_stack_handle(h_dia, 12u32, 0u32))
+        sim_fire_use(sim, 1u32, h.tiers[1u64], false)
+        assert marrow.Ui.gui_screen_open()
+        let p_sh: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 1u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_sh.view_of())
+        on_net_c2s()
+        let bag_mid: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        assert meta_has_native_container(bag_mid)
+        // Must NOT store duplicate legacy inmis:backpack!
+        let probe: [u8; 8] = [0u8; 8]
+        assert marrow.WorldRead.component_read(bag_mid, h.comp_backpack, mut probe) == marrow.COMPONENT_READ_ERR_NOT_FOUND
+
+        // 4. Upgrade frayed -> plated via on_craft_eval preserves exact meta_id (container + inmis:id)!
+        let grid: Vec<marrow.StackHandle> = [
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h.tiers[1u64], 1u32, bag_mid),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+        ]
+        marrow.sim_set_craft_input(sim, .Some(marrow.CraftInput {
+            recipe_hash: h.tiers[2u64], width: 3u8, height: 3u8, slots: move grid,
+        }))
+        on_craft_eval()
+        let cout_opt: Option<marrow.CraftOutput> = marrow.sim_take_craft_output(sim)
+        assert cout_opt.is_some()
+        let cout: marrow.CraftOutput = cout_opt.unwrap_or(marrow.craft_output_none())
+        assert cout.result.key.bits == h.tiers[2u64] && cout.result.amount == 1i64
+        assert (cout.result.aux_val & 0xFFFF_FFFFu64).to_u32() == bag_mid
+
+        // 5. Move diamonds to slot 8, shrink plated tier to 2x1 (2 slots) -> on_craft_eval refuses!
+        let p_pk: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 0u16 }, kind: .Left })
+        let p_pl: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 8u16 }, kind: .Left })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_pk.view_of())
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_pl.view_of())
+        on_net_c2s()
+        let bag_mid8: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        let op_ev: marrow.EventContext = marrow.event_context_empty()
+        op_ev.player_id = 1u32
+        op_ev.flags = 2u32
+        marrow.sim_set_event_context(sim, op_ev)
+        marrow.sim_set_command_text(sim, "inmis tier plated 2 1")
+        on_command_exec()
+        let grid2: Vec<marrow.StackHandle> = [
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h.tiers[1u64], 1u32, bag_mid8),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+            make_stack_handle(h_ir, 1u32, 0u32),
+        ]
+        marrow.sim_set_craft_input(sim, .Some(marrow.CraftInput {
+            recipe_hash: h.tiers[2u64], width: 3u8, height: 3u8, slots: move grid2,
+        }))
+        on_craft_eval()
+        assert marrow.sim_take_craft_output(sim).is_none()
+
+        // 6. Toggle allowBackpacksInChestplate=false and fireproof frayed=true (applies item_set_default_components).
+        marrow.sim_set_command_text(sim, "inmis set allowBackpacksInChestplate false")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "inmis fireproof frayed true")
+        on_command_exec()
+
+        // 7. Equip backpack in chestplate and run on_client_tick (exercises 3D worn sync).
+        assert marrow.WorldWrite.set_player_slot(1u32, SLOT_CHESTPLATE, make_stack_handle(h.tiers[3u64], 1u32, 0u32))
+        on_client_tick()
+
+        // 8. Mod Menu OPEN_CONFIG via on_screen_lifecycle.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        let sev: marrow.ScreenLifecycleEvent = marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: 0u32
+            flags: 0u32
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: prim.id_hash_full(MOD_ID)
+        }
+        marrow.sim_set_command_text(sim, "inmis")
+        marrow.sim_set_screen_event(sim, .Some(sev))
+        on_screen_lifecycle()
+
         on_shutdown()
     }
     marrow.sim_close(move sim)

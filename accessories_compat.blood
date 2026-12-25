@@ -3,10 +3,8 @@ namespace inmis
 // Wire-compatible binary IPC codec for `MarrowMC/accessories` (`accessories.api.v1`).
 // Matches `accessories/api.blood` and `accessories/save_codec.blood` byte-for-byte.
 //
-// `Core.service_exists` / `Core.service_call` merged on `MarrowMC/marrow` `main`
-// in PR #591 (`ff00532e6`), after `snap-259ac118` (`GAP-INMIS-03`). Once a
-// post-#591 runtime snapshot is active and `accessories` exposes `on_service_call`,
-// `hooks.blood` invokes these exact encoded frames directly over `Core.service_call`.
+// Uses Marrow `Core.service_exists` / `Core.service_call` for live same-side IPC
+// whenever `MarrowMC/accessories` is co-loaded (optional, zero compile-time dep).
 
 /// Canonical `accessories` service identifier.
 pub const ACC_SERVICE_ID: str = "accessories.api.v1"
@@ -239,4 +237,88 @@ pub fn acc_decode_entries_response(raw: [u8]) -> Option<Vec<AccSlotEntry>> {
         return .None
     }
     .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Live `Core.service_call` client wrappers (`#591`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when a live, non-quarantined `accessories.api.v1` provider is loaded.
+pub fn acc_is_available() -> bool needs { marrow.Core } {
+    marrow.Core.service_exists(marrow.service_hash(ACC_SERVICE_ID))
+}
+
+/// Queries all non-empty equipped accessory stacks for `(uuid_hi, uuid_lo)`.
+pub fn acc_get_equipped(uuid_hi: u64, uuid_lo: u64, include_cosmetics: bool) -> Vec<AccSlotEntry> needs { marrow.Core } {
+    let svc: u64 = marrow.service_hash(ACC_SERVICE_ID)
+    if !marrow.Core.service_exists(svc) {
+        return Vec.new<AccSlotEntry>()
+    }
+    let req: [u8; 18] = acc_encode_get_equipped(uuid_hi, uuid_lo, include_cosmetics)
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let rc: i64 = marrow.Core.service_call(svc, ACC_OP_GET_EQUIPPED, req, mut buf.view_of_mut())
+    if rc == -3i64 {
+        buf = Vec.filled<u8>(32768u64, 0u8)
+        rc = marrow.Core.service_call(svc, ACC_OP_GET_EQUIPPED, req, mut buf.view_of_mut())
+    }
+    if rc <= 0i64 || rc.to_u64() > buf.len() {
+        return Vec.new<AccSlotEntry>()
+    }
+    acc_decode_entries_response(buf.view_of()[0u64..rc.to_u64()]) ?? Vec.new<AccSlotEntry>()
+}
+
+/// Reads one `(slot_hash, index, cosmetic)` accessory slot for `(uuid_hi, uuid_lo)`.
+pub fn acc_get_slot(uuid_hi: u64, uuid_lo: u64, slot_hash: u64, index: u32, cosmetic: bool) -> Option<AccSlotEntry> needs { marrow.Core } {
+    let svc: u64 = marrow.service_hash(ACC_SERVICE_ID)
+    if !marrow.Core.service_exists(svc) {
+        return .None
+    }
+    let req: [u8; 30] = acc_encode_get_slot(uuid_hi, uuid_lo, slot_hash, index, cosmetic)
+    let buf: [u8; 128] = [0u8; 128]
+    let rc: i64 = marrow.Core.service_call(svc, ACC_OP_GET_SLOT, req, mut buf)
+    if rc <= 0i64 || rc.to_u64() > 128u64 {
+        return .None
+    }
+    acc_decode_slot_response(buf[0u64..rc.to_u64()])
+}
+
+/// Writes one `(slot_hash, index, cosmetic)` accessory slot on the server (requires caller `.WorldWrite`).
+pub fn acc_set_slot(uuid_hi: u64, uuid_lo: u64, entry: AccSlotEntry) -> bool needs { marrow.Core } {
+    let svc: u64 = marrow.service_hash(ACC_SERVICE_ID)
+    if !marrow.Core.service_exists(svc) {
+        return false
+    }
+    let req: Vec<u8> = acc_encode_set_slot(uuid_hi, uuid_lo, entry)
+    let buf: [u8; 128] = [0u8; 128]
+    let rc: i64 = marrow.Core.service_call(svc, ACC_OP_SET_SLOT, req.view_of(), mut buf)
+    rc >= 3i64 && buf[0u64] == ACC_API_VERSION && buf[1u64] == ACC_STATUS_OK
+}
+
+/// Registers declarative `AccessorySpec`s for all 8 backpacks and `inmis:ender_pouch`
+/// (disabling `can_equip_from_use` so right-clicking opens the item, and setting
+/// `hide_default_render = true` on backpacks so Inmis's own 3D back renderer draws them).
+pub fn acc_register_all_specs(cfg: Config, hashes: CachedHashes) -> bool needs { marrow.Core } {
+    let svc: u64 = marrow.service_hash(ACC_SERVICE_ID)
+    if !marrow.Core.service_exists(svc) {
+        return false
+    }
+    let allow: bool = cfg.enable_trinket_compatibility
+    let buf: [u8; 16] = [0u8; 16]
+    let all_ok: bool = true
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        let snd: u64 = config_tier_sound_hash(cfg, i.to_u8())
+        let req: Vec<u8> = acc_encode_register_backpack_spec(hashes.tiers[i], allow, snd, true)
+        let rc: i64 = marrow.Core.service_call(svc, ACC_OP_REGISTER_SPEC, req.view_of(), mut buf)
+        if rc < 3i64 || buf[1u64] != ACC_STATUS_OK {
+            all_ok = false
+        }
+        i += 1u64
+    }
+    let ep_req: Vec<u8> = acc_encode_register_backpack_spec(hashes.ender_pouch, allow, hashes.sound_ender_open, false)
+    let ep_rc: i64 = marrow.Core.service_call(svc, ACC_OP_REGISTER_SPEC, ep_req.view_of(), mut buf)
+    if ep_rc < 3i64 || buf[1u64] != ACC_STATUS_OK {
+        all_ok = false
+    }
+    all_ok
 }

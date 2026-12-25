@@ -4,13 +4,29 @@ Mod {
     id: "inmis"
     name: "Inmis (Unofficial Marrow Port)"
     version: "0.0.1"
+    description: "Tiered, server-authoritative backpacks and an Ender Pouch with native container storage, upgrade crafting that preserves contents, 3D worn rendering, and Accessories back-slot support. Unofficial Marrow port of Draylar/inmis (2.8.1)."
     side: .Both
     sdk: "^0.3.7"
     mc: ["26.4.1"]
     license: "MIT"
-    authors: ["MarrowMC contributors"]
+    icon: "assets/inmis/icon.png"
+    homepage: "https://github.com/MarrowMC/inmis"
+    issues: "https://github.com/MarrowMC/inmis/issues"
     repo: "https://github.com/MarrowMC/inmis"
-    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    authors: ["MarrowMC", "Draylar (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/inmis" },
+        Credit { name: "Draylar (upstream)", role: "Author", homepage: "https://github.com/Draylar/inmis" },
+        Credit { name: "shedaniel (upstream)", role: "Contributor" },
+        Credit { name: "OmegaJak (upstream)", role: "Contributor" },
+        Credit { name: "Globox1997 (upstream)", role: "Contributor" }
+    ]
+    links: [
+        Link { key: "inmis.upstream", url: "https://github.com/Draylar/inmis" }
+    ]
+    namespaces: ["inmis"]
+    has_config_screen: true
+    caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
         .Shutdown,
@@ -23,12 +39,121 @@ Mod {
         .PlayerLeave,
         .PlayerDeath,
         .ItemAction,
+        .CraftEval,
         .NetC2s,
         .NetS2c,
         .WorldLoad,
         .ConfigReload,
         .CommandExec,
         .ClientCommand,
+        .ScreenLifecycle,
+    ]
+    commands: [
+        Command {
+            name: "inmis"
+            side: .Server
+            perm_level: 0
+            executable: true
+            children: [
+                Literal { name: "help", perm_level: 0, executable: true },
+                Literal { name: "config", perm_level: 0, executable: true },
+                Literal { name: "get", perm_level: 0, executable: true },
+                Literal {
+                    name: "set"
+                    perm_level: 2
+                    children: [
+                        Arg {
+                            name: "key"
+                            kind: .Word
+                            suggestions: [
+                                "unstackablesOnly",
+                                "disableShulkers",
+                                "playSound",
+                                "requireArmorTrinketToOpen",
+                                "allowBackpacksInChestplate",
+                                "enableTrinketCompatibility",
+                                "spillArmorBackpacksOnDeath",
+                                "spillMainBackpacksOnDeath",
+                                "trinketRendering",
+                                "guiTitleColor"
+                            ]
+                            children: [
+                                Arg { name: "value", kind: .Word, executable: true, suggestions: ["true", "false", "0x404040"] }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "tier"
+                    perm_level: 2
+                    children: [
+                        Arg {
+                            name: "name"
+                            kind: .Word
+                            suggestions: ["baby", "frayed", "plated", "gilded", "bejeweled", "blazing", "withered", "endless"]
+                            children: [
+                                Arg {
+                                    name: "cols"
+                                    kind: .Int
+                                    min: 1
+                                    max: 18
+                                    children: [
+                                        Arg {
+                                            name: "rows"
+                                            kind: .Int
+                                            min: 1
+                                            max: 14
+                                            executable: true
+                                            children: [
+                                                Arg { name: "openSound", kind: .Ident, executable: true }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "fireproof"
+                    perm_level: 2
+                    children: [
+                        Arg {
+                            name: "name"
+                            kind: .Word
+                            suggestions: ["baby", "frayed", "plated", "gilded", "bejeweled", "blazing", "withered", "endless"]
+                            children: [
+                                Arg { name: "value", kind: .Bool, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "blacklist"
+                    perm_level: 0
+                    children: [
+                        Literal { name: "list", perm_level: 0, executable: true },
+                        Literal { name: "clear", perm_level: 2, executable: true },
+                        Literal {
+                            name: "add"
+                            perm_level: 2
+                            children: [
+                                Arg { name: "item", kind: .Ident, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "remove"
+                            perm_level: 2
+                            children: [
+                                Arg { name: "item", kind: .Ident, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal { name: "reload", perm_level: 2, executable: true },
+                Literal { name: "reset", perm_level: 2, executable: true }
+            ]
+        }
     ]
     deps: []
 }
