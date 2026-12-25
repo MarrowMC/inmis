@@ -1,0 +1,1920 @@
+namespace inmis
+
+// Marrow SDK v3 lifecycle, interaction, networking, death-spill, tooltip,
+// command, and UI hooks for the unofficial Marrow port of Inmis (2.8.1, MIT).
+//
+// All mutable state lives on the heap inside `StateAnchor { inner: std.Box<LiveState> }`
+// anchored via `marrow.StateLease` so Windows JVM render-thread stack frames
+// stay well under 128 KiB.
+
+priv const EV_OFFHAND: u32 = 1u32 << 1u32
+priv const COMP_FAST_BYTES: u64 = 512u64
+priv const PENDING_MIRROR_TTL: u64 = 4u64
+priv const OPEN_GRACE_TICKS: u8 = 15u8
+priv const MAX_C2S_DRAIN: u32 = 128u32
+priv const MAX_S2C_DRAIN: u32 = 128u32
+priv const MAX_SYNC_PLAYERS: u64 = 256u64
+priv const DROP_PICKUP_DELAY: i32 = 40i32
+priv const MAX_SENT_META_HASHES: u64 = 512u64
+
+/// Pending `set_player_slot` echo guard preventing rapid same-tick clicks from
+/// reading a stale pre-write host mirror while still detecting external edits.
+pub struct PendingSlotWrite {
+    /// Player inventory slot index (`0..=40`).
+    pub slot: u16
+    /// Server tick after which this guard expires.
+    pub until_tick: u64
+    /// Mirror `StackHandle` observed before our write.
+    pub old_handle: marrow.StackHandle
+    /// `StackHandle` we wrote.
+    pub new_handle: marrow.StackHandle
+    /// Authoritative `BagStack` we wrote.
+    pub new_stack: BagStack
+}
+
+/// Server-authoritative open `BackpackScreen` session (strictly session-only).
+pub struct ServerSession {
+    /// Owning player entity ID.
+    pub player_id: u32
+    /// Monotonic session revision (never `0`).
+    pub screen_rev: u32
+    /// Dimension in which the backpack was opened.
+    pub dim: i32
+    /// Tracked location of the open backpack.
+    pub loc: BagLocation
+    /// Built-in tier index (`0..8`).
+    pub tier_idx: u8
+    /// Columns per row.
+    pub row_width: u8
+    /// Displayed rows (may exceed configured rows for shrunk-tier overflow).
+    pub num_rows: u8
+    /// Configured writable capacity (`row_width * cfg_rows`).
+    pub cfg_cap: u16
+    /// Expected backpack item ID hash.
+    pub bag_item_hash: u64
+    /// Expected unique backpack instance UUID (`inmis:id`).
+    pub bag_uuid: BagUuid
+    /// Most recent authoritative `meta_id` of the open backpack item.
+    pub bag_meta_id: u32
+    /// Previous `meta_id` prior to an in-flight `set_player_slot` write.
+    pub prev_bag_meta_id: u32
+    /// `true` when the backpack had no UUID prior to the in-flight open stamp.
+    pub prev_bag_had_no_uuid: bool
+    /// Tick until which `prev_bag_meta_id` is tolerated as an in-flight mirror echo.
+    pub pending_bag_until_tick: u64
+    /// Authoritative backpack slots (`len <= MAX_BAG_SLOTS`).
+    pub bag: Vec<BagStack>
+    /// Authoritative cursor-carried stack (refunded on close/death/leave/disappear).
+    pub carried: BagStack
+    /// Monotonic S2C sync sequence number.
+    pub state_seq: u32
+    /// `meta_hash` values already sent to this client via `SyncSlotMeta`.
+    pub sent_meta_hashes: Vec<u64>
+    /// Last synced player inventory handles (for detecting external `/give` or pickup changes).
+    pub last_inv_handles: Vec<marrow.StackHandle>
+    /// Short-lived guards for in-flight `set_player_slot` writes.
+    pub pending_inv: Vec<PendingSlotWrite>
+}
+
+/// Heap-allocated root state for `inmis`.
+pub struct LiveState {
+    /// Precomputed `xxh64` hashes.
+    pub hashes: CachedHashes
+    /// Active configuration (server-authoritative on server; synced gameplay fields on client).
+    pub cfg: Config
+    /// SplitMix64 PRNG state for UUID generation and death-spill scatter velocities.
+    pub rng_state: u64
+    /// Monotonic counter mixed into generated `BagUuid`s.
+    pub uuid_seq: u64
+    /// Next monotonic `screen_rev` issued by the server.
+    pub next_screen_rev: u32
+    /// Active server-side `BackpackScreen` sessions (never persisted).
+    pub sessions: Vec<ServerSession>
+    /// Per-player C2S rate limiter.
+    pub rate_limiter: RateLimiter
+    /// Session-only client `BackpackScreen` state.
+    pub screen: ClientBackpackScreen
+    /// Session-only client `/inmis config` screen state.
+    pub cfg_screen: ConfigScreenState
+    /// Remaining ticks to retry opening `/inmis config` after `ChatScreen` closes.
+    pub pending_cfg_open_ticks: u8
+    /// Cached `minecraft:item` `hash -> "ns:path"` lookup.
+    pub item_cache: ItemIdCache
+    /// Whether the client has received/requested initial config sync.
+    pub client_cfg_requested: bool
+    /// Previous `Escape` key state for edge-triggered close.
+    pub prev_esc_down: bool
+    /// Previous `E` key state for edge-triggered close.
+    pub prev_e_down: bool
+    /// Reusable C2S receive buffer (kept on heap, off the JVM stack).
+    pub c2s_buf: Vec<u8>
+    /// Reusable S2C receive buffer (kept on heap, off the JVM stack).
+    pub s2c_buf: Vec<u8>
+}
+
+/// 8-byte state anchor wrapping `std.Box<LiveState>`.
+pub struct StateAnchor {
+    /// Boxed live state.
+    pub inner: std.Box<LiveState>
+}
+
+/// Allocates a fresh `StateAnchor` with default configuration and empty session state.
+pub fn new_state_anchor() -> StateAnchor {
+    let cfg: Config = config_default()
+    let cs: ConfigScreenState = config_screen_new(cfg)
+    StateAnchor {
+        inner: std.Box.new<LiveState>(LiveState {
+            hashes: cached_hashes_new()
+            cfg: move cfg
+            rng_state: 0x494E_4D49_535F_3238u64
+            uuid_seq: 1u64
+            next_screen_rev: 1u32
+            sessions: Vec.new<ServerSession>()
+            rate_limiter: rate_limiter_new()
+            screen: client_backpack_screen_new()
+            cfg_screen: move cs
+            pending_cfg_open_ticks: 0u8
+            item_cache: item_id_cache_new()
+            client_cfg_requested: false
+            prev_esc_down: false
+            prev_e_down: false
+            c2s_buf: Vec.filled<u8>(MAX_C2S_BYTES, 0u8)
+            s2c_buf: Vec.filled<u8>(MAX_S2C_BYTES, 0u8)
+        })
+    }
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    marrow.state_claim<StateAnchor>(|| new_state_anchor())
+}
+
+// ---------------------------------------------------------------------------
+// Component (`MCP1`) helpers
+// ---------------------------------------------------------------------------
+
+priv enum CompRead {
+    Absent
+    Ok { pub bytes: Vec<u8> }
+    Err
+}
+
+priv fn read_comp_bytes(meta_id: u32, comp_hash: u64, redact: bool) -> CompRead needs { marrow.WorldRead } {
+    if meta_id == META_ID_INVALID {
+        return .Err
+    }
+    if meta_id == component.META_ID_EMPTY {
+        return .Absent
+    }
+    let fast: [u8; 512] = [0u8; 512]
+    let rc: i64 = if redact {
+        marrow.WorldRead.component_export(meta_id, mut fast)
+    } else {
+        marrow.WorldRead.component_read(meta_id, comp_hash, mut fast)
+    }
+    if rc == marrow.COMPONENT_READ_ERR_NOT_FOUND {
+        return .Absent
+    }
+    if rc < 0i64 || rc.to_u64() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return .Err
+    }
+    let n: u64 = rc.to_u64()
+    if n <= COMP_FAST_BYTES {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(fast[i])
+            i += 1u64
+        }
+        return .Ok { bytes: move out }
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let rc2: i64 = if redact {
+        marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    } else {
+        marrow.WorldRead.component_read(meta_id, comp_hash, mut buf.view_of_mut())
+    }
+    if rc2 != rc {
+        return .Err
+    }
+    .Ok { bytes: move buf }
+}
+
+/// Reads and decodes `inmis:backpack` `INMB` v1 data from `meta_id` (returns `.None` when absent or invalid).
+pub fn read_bag_data_from_meta(meta_id: u32, comp_backpack_hash: u64) -> Option<BagData> needs { marrow.WorldRead } {
+    match read_comp_bytes(meta_id, comp_backpack_hash, false) {
+        .Ok { bytes } => decode_bag_data(bytes.view_of()),
+        _ => .None,
+    }
+}
+
+priv fn read_bag_uuid_from_meta(meta_id: u32, hashes: CachedHashes) -> Option<BagUuid> needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return .None
+    }
+    let id_buf: [u8; 16] = [0u8; 16]
+    let rc: i64 = marrow.WorldRead.component_read(meta_id, hashes.comp_id, mut id_buf)
+    if rc == 16i64 {
+        if decode_bag_uuid_fast(id_buf) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    let hdr_buf: [u8; 26] = [0u8; 26]
+    let rc2: i64 = marrow.WorldRead.component_read(meta_id, hashes.comp_backpack, mut hdr_buf)
+    if rc2 >= INMB_HEADER_BYTES.to_i64() {
+        return peek_inmb_uuid(hdr_buf)
+    }
+    .None
+}
+
+priv fn intern_mcp1_server(mcp1: [u8]) -> Option<u32> needs { marrow.WorldWrite } {
+    if mcp1.len() == 0u64 || component.is_empty_canonical_patch(mcp1) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    if mcp1.len() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return .None
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, mcp1)
+    if mid == META_ID_INVALID { .None } else { .Some(mid) }
+}
+
+priv fn gen_bag_uuid(mut st: LiveState, player_id: u32, slot_tag: u64, item_hash: u64) -> BagUuid needs { marrow.Core, marrow.WorldRead } {
+    let seq: u64 = st.uuid_seq
+    st.uuid_seq += 1u64
+    let (uhi, ulo): (u64, u64) = marrow.WorldRead.player_uuid(player_id) ?? (player_id.to_u64(), 0u64)
+    let ea: u64 = marrow.Core.wall_time_ns() ^ marrow.Core.monotonic_ns() ^ uhi ^ seq
+    let eb: u64 = marrow.Core.rng_seed() ^ marrow.Core.tick() ^ ulo ^ slot_tag ^ item_hash
+    next_bag_uuid(mut st.rng_state, ea, eb)
+}
+
+// ---------------------------------------------------------------------------
+// Player & stack reading helpers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn handle_eq(a: marrow.StackHandle, b: marrow.StackHandle) -> bool {
+    let ae: bool = marrow.stack_handle_is_empty(a)
+    let be: bool = marrow.stack_handle_is_empty(b)
+    if ae && be { return true }
+    if ae || be { return false }
+    a.key.bits == b.key.bits && a.amount == b.amount && (a.aux_val & 0xFFFF_FFFFu64) == (b.aux_val & 0xFFFF_FFFFu64)
+}
+
+priv fn player_state_ok(player_id: u32) -> (bool, bool) needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return (false, false)
+    }
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        if !(v.health > 0.0f32) || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return (false, false)
+        }
+        return (true, v.game_mode == marrow.GAME_MODE_CREATIVE)
+    }
+    // Fail closed if player vitals are unavailable only when absent; allow basic SimHost without vitals.
+    (true, false)
+}
+
+priv fn enrich_bag_stack(hashes: CachedHashes, mut st: BagStack, det_opt: Option<marrow.ItemDetails>) needs { marrow.Data } {
+    if bag_stack_is_empty(st) {
+        return
+    }
+    if is_backpack_hash(hashes, st.item_hash) || st.item_hash == hashes.ender_pouch {
+        st.max_stack = 1u16
+    }
+    if det_opt is .Some(det) {
+        if det.max_stack >= 1u32 && det.max_stack <= 99u32 {
+            st.max_stack = det.max_stack.to_u16()
+        }
+        st.damage = det.damage
+        st.max_damage = det.max_damage
+        if (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 {
+            st.flags = st.flags | BAG_STACK_FLAG_GLINT
+        }
+        if (det.flags & marrow.ITEM_FLAG_CUSTOM_NAME) != 0u32 {
+            st.flags = st.flags | BAG_STACK_FLAG_CUSTOM_NAME
+        }
+    }
+    if is_vanilla_shulker_hash(hashes, st.item_hash)
+        || marrow.Data.tag_has(hashes.tag_shulker_boxes, resource.key_from_bits(st.item_hash))
+    {
+        st.flags = st.flags | BAG_STACK_FLAG_SHULKER
+    }
+}
+
+priv fn read_player_slot_stack(hashes: CachedHashes, player_id: u32, slot: u16) -> (marrow.StackHandle, BagStack) needs { marrow.WorldRead, marrow.Data } {
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if marrow.stack_handle_is_empty(sh) {
+        return (marrow.stack_handle_empty(), bag_stack_empty())
+    }
+    let ih: u64 = sh.key.bits
+    let mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let cnt: u32 = if sh.amount <= 0i64 { 0u32 } else if sh.amount > 99i64 { 100u32 } else { sh.amount.to_u32() }
+    let mcp1: Vec<u8> = Vec.new<u8>()
+    let eff_mid: u32 = mid
+    if mid != component.META_ID_EMPTY && mid != META_ID_INVALID {
+        match read_comp_bytes(mid, 0u64, false) {
+            .Ok { bytes } => {
+                if !component.is_empty_canonical_patch(bytes.view_of()) {
+                    mcp1 = move bytes
+                } else {
+                    eff_mid = component.META_ID_EMPTY
+                }
+            },
+            .Absent => {
+                // Unknown/unreadable meta_id: mark invalid so we never strip components!
+                eff_mid = META_ID_INVALID
+            },
+            .Err => {
+                eff_mid = META_ID_INVALID
+            },
+        }
+    }
+    let bs: BagStack = BagStack {
+        item_hash: ih
+        count: cnt
+        max_stack: 64u16
+        flags: 0u16
+        damage: 0u32
+        max_damage: 0u32
+        meta_id: eff_mid
+        mcp1: move mcp1
+    }
+    if eff_mid != META_ID_INVALID && cnt >= 1u32 && cnt <= VANILLA_MAX_STACK {
+        let det: Option<marrow.ItemDetails> = match marrow.WorldRead.player_item_details(player_id, slot) {
+            .Some(d) => .Some(d),
+            .None => marrow.WorldRead.item_details_for(ih, eff_mid),
+        }
+        enrich_bag_stack(hashes, mut bs, det)
+    }
+    (sh, bs)
+}
+
+priv fn read_session_inv(
+    hashes: CachedHashes,
+    mut sess: ServerSession,
+    tick: u64,
+) -> (Vec<marrow.StackHandle>, Vec<BagStack>) needs { marrow.WorldRead, marrow.Data } {
+    let handles: Vec<marrow.StackHandle> = Vec.with_capacity<marrow.StackHandle>(PLAYER_INV_SLOTS)
+    let stacks: Vec<BagStack> = Vec.with_capacity<BagStack>(PLAYER_INV_SLOTS)
+    let keep_pending: Vec<PendingSlotWrite> = Vec.new<PendingSlotWrite>()
+
+    let s: u64 = 0u64
+    while s < PLAYER_INV_SLOTS {
+        let su: u16 = s.to_u16()
+        let raw_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(sess.player_id, su)
+        let used_pending: bool = false
+        let pi: u64 = 0u64
+        while pi < sess.pending_inv.len() {
+            if sess.pending_inv[pi].slot == su {
+                let until: u64 = sess.pending_inv[pi].until_tick
+                let old_h: marrow.StackHandle = sess.pending_inv[pi].old_handle
+                let new_h: marrow.StackHandle = sess.pending_inv[pi].new_handle
+                if tick <= until && handle_eq(raw_sh, old_h) && !handle_eq(raw_sh, new_h) {
+                    let ns: BagStack = bag_stack_clone(sess.pending_inv[pi].new_stack)
+                    handles.push(new_h)
+                    stacks.push(bag_stack_clone(ns))
+                    keep_pending.push(PendingSlotWrite {
+                        slot: su, until_tick: until, old_handle: old_h, new_handle: new_h, new_stack: move ns,
+                    })
+                    used_pending = true
+                }
+                break
+            }
+            pi += 1u64
+        }
+        if !used_pending {
+            let (sh, bs): (marrow.StackHandle, BagStack) = read_player_slot_stack(hashes, sess.player_id, su)
+            handles.push(sh)
+            stacks.push(move bs)
+        }
+        s += 1u64
+    }
+    sess.pending_inv = move keep_pending
+    (handles, stacks)
+}
+
+priv fn record_pending_slot(
+    mut sess: ServerSession,
+    slot: u16,
+    until_tick: u64,
+    old_h: marrow.StackHandle,
+    new_h: marrow.StackHandle,
+    new_stack: BagStack,
+) {
+    let i: u64 = 0u64
+    while i < sess.pending_inv.len() {
+        if sess.pending_inv[i].slot == slot {
+            sess.pending_inv[i] = PendingSlotWrite {
+                slot: slot, until_tick: until_tick,
+                old_handle: old_h, new_handle: new_h,
+                new_stack: bag_stack_clone(new_stack),
+            }
+            return
+        }
+        i += 1u64
+    }
+    sess.pending_inv.push(PendingSlotWrite {
+        slot: slot, until_tick: until_tick,
+        old_handle: old_h, new_handle: new_h,
+        new_stack: bag_stack_clone(new_stack),
+    })
+}
+
+priv fn hydrate_bag_slots(
+    hashes: CachedHashes,
+    data: BagData,
+    total_len: u64,
+) -> Vec<BagStack> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let slots: Vec<BagStack> = bag_stacks_empty(total_len)
+    let i: u64 = 0u64
+    while i < data.entries.len() {
+        let idx: u64 = data.entries[i].slot.to_u64()
+        if idx < total_len {
+            let ih: u64 = data.entries[i].item_hash
+            let cnt: u32 = data.entries[i].count
+            let m: Vec<u8> = Vec.with_capacity<u8>(data.entries[i].mcp1.len())
+            let k: u64 = 0u64
+            while k < data.entries[i].mcp1.len() {
+                m.push(data.entries[i].mcp1[k])
+                k += 1u64
+            }
+            let mid: u32 = if m.len() > 0u64 {
+                intern_mcp1_server(m.view_of()) ?? META_ID_INVALID
+            } else {
+                component.META_ID_EMPTY
+            }
+            let bs: BagStack = BagStack {
+                item_hash: ih, count: cnt, max_stack: 64u16, flags: 0u16,
+                damage: 0u32, max_damage: 0u32, meta_id: mid, mcp1: move m,
+            }
+            if mid != META_ID_INVALID {
+                let det: Option<marrow.ItemDetails> = marrow.WorldRead.item_details_for(ih, mid)
+                enrich_bag_stack(hashes, mut bs, det)
+            }
+            slots[idx] = move bs
+        }
+        i += 1u64
+    }
+    slots
+}
+
+priv fn read_custom_name(item_hash: u64, meta_id: u32) -> str needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY || meta_id == META_ID_INVALID {
+        return ""
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut buf)
+    if n == 0u32 {
+        return ""
+    }
+    let take: u64 = if n.to_u64() > 128u64 { 128u64 } else { n.to_u64() }
+    std.text.from_utf8_slice(buf[0u64..take]) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Network send helpers
+// ---------------------------------------------------------------------------
+
+priv fn send_c2s(chan: u64, pkt: C2sPacket) needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_c2s(pkt)
+    if bytes.len() <= MAX_C2S_BYTES {
+        let _ = marrow.Net.send_server(chan, bytes.view_of())
+    }
+}
+
+priv fn send_s2c(player_id: u32, chan: u64, pkt: S2cPacket) needs { marrow.Net } {
+    let bytes: Vec<u8> = encode_s2c(pkt)
+    if bytes.len() <= MAX_S2C_BYTES {
+        let _ = marrow.Net.send_player(player_id, chan, bytes.view_of())
+    }
+}
+
+priv fn flush_client_outbox(mut st: LiveState) needs { marrow.Net } {
+    let ch: u64 = st.hashes.chan_c2s
+    let i: u64 = 0u64
+    while i < st.screen.outbox.len() {
+        send_c2s(ch, st.screen.outbox[i])
+        i += 1u64
+    }
+    st.screen.outbox.clear()
+}
+
+priv fn broadcast_config(st: LiveState) needs { marrow.WorldRead, marrow.Net } {
+    let bytes: Vec<u8> = encode_s2c(.ConfigSync { cfg: config_clone(st.cfg) })
+    if bytes.len() > MAX_S2C_BYTES {
+        return
+    }
+    let pids: [u32; 256] = [0u32; 256]
+    let cnt: u32 = marrow.WorldRead.player_list(mut pids)
+    let n: u64 = if cnt.to_u64() < MAX_SYNC_PLAYERS { cnt.to_u64() } else { MAX_SYNC_PLAYERS }
+    let i: u64 = 0u64
+    while i < n {
+        if pids[i] != 0u32 {
+            let _ = marrow.Net.send_player(pids[i], st.hashes.chan_s2c, bytes.view_of())
+        }
+        i += 1u64
+    }
+}
+
+priv fn maybe_send_slot_meta(
+    mut sess: ServerSession,
+    chan_s2c: u64,
+    slot_code: u16,
+    bs: BagStack,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if bag_stack_is_empty(bs) || bs.mcp1.len() == 0u64 || bs.mcp1.len() > MAX_SYNC_META_BYTES {
+        return
+    }
+    let mh: u64 = std.hash.xxh64(bs.mcp1.view_of(), 0u64)
+    if mh == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < sess.sent_meta_hashes.len() {
+        if sess.sent_meta_hashes[i] == mh {
+            return
+        }
+        i += 1u64
+    }
+    // Always export through `component_export` so `SeededContainerLoot.seed` is stripped before S2C.
+    let mid: u32 = intern_mcp1_server(bs.mcp1.view_of()) ?? META_ID_INVALID
+    if mid == META_ID_INVALID || mid == component.META_ID_EMPTY {
+        return
+    }
+    if read_comp_bytes(mid, 0u64, true) is .Ok { bytes } {
+        if bytes.len() > 0u64 && bytes.len() <= MAX_SYNC_META_BYTES {
+            send_s2c(sess.player_id, chan_s2c, .SyncSlotMeta {
+                screen_rev: sess.screen_rev,
+                slot_code: slot_code,
+                meta_hash: mh,
+                mcp1: move bytes,
+            })
+            if sess.sent_meta_hashes.len() >= MAX_SENT_META_HASHES {
+                sess.sent_meta_hashes[0u64] = mh
+            } else {
+                sess.sent_meta_hashes.push(mh)
+            }
+        }
+    }
+}
+
+priv fn send_full_session_sync(
+    mut sess: ServerSession,
+    chan_s2c: u64,
+    inv: [BagStack],
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let all: Vec<(u16, WireStack)> = Vec.new<(u16, WireStack)>()
+    let bi: u64 = 0u64
+    while bi < sess.bag.len() {
+        if !bag_stack_is_empty(sess.bag[bi]) {
+            all.push((bi.to_u16(), wire_stack_from_bag(sess.bag[bi])))
+            let copy: BagStack = bag_stack_clone(sess.bag[bi])
+            maybe_send_slot_meta(mut sess, chan_s2c, bi.to_u16(), copy)
+        }
+        bi += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < inv.len() && ii < PLAYER_INV_SLOTS {
+        if !bag_stack_is_empty(inv[ii]) {
+            let code: u16 = SLOT_CODE_PLAYER_BASE + ii.to_u16()
+            all.push((code, wire_stack_from_bag(inv[ii])))
+            maybe_send_slot_meta(mut sess, chan_s2c, code, inv[ii])
+        }
+        ii += 1u64
+    }
+    let car_copy: BagStack = bag_stack_clone(sess.carried)
+    let car_w: WireStack = wire_stack_from_bag(car_copy)
+    maybe_send_slot_meta(mut sess, chan_s2c, SLOT_CODE_CARRIED, car_copy)
+
+    if all.is_empty() {
+        send_s2c(sess.player_id, chan_s2c, .SyncSlots {
+            screen_rev: sess.screen_rev, state_seq: sess.state_seq,
+            reset_all: true, carried: car_w, entries: Vec.new<(u16, WireStack)>(),
+        })
+        return
+    }
+    let off: u64 = 0u64
+    let first: bool = true
+    while off < all.len() {
+        let end: u64 = if all.len() - off > MAX_SYNC_ENTRIES_PER_PKT { off + MAX_SYNC_ENTRIES_PER_PKT } else { all.len() }
+        let chunk: Vec<(u16, WireStack)> = Vec.with_capacity<(u16, WireStack)>(end - off)
+        let k: u64 = off
+        while k < end {
+            chunk.push(all[k])
+            k += 1u64
+        }
+        send_s2c(sess.player_id, chan_s2c, .SyncSlots {
+            screen_rev: sess.screen_rev, state_seq: sess.state_seq,
+            reset_all: first, carried: car_w, entries: move chunk,
+        })
+        first = false
+        off = end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drop & session lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn spawn_drop_stack(dim: i32, pos: marrow.Vec3d, vel: marrow.Vec3d, bs: BagStack, delay: i32) -> bool needs { marrow.WorldWrite } {
+    if bag_stack_is_empty(bs) {
+        return true
+    }
+    let .Some(mid) = intern_mcp1_server(bs.mcp1.view_of()) else {
+        return false
+    }
+    let sh: marrow.StackHandle = make_stack_handle(bs.item_hash, bs.count, mid)
+    marrow.WorldWrite.drop_item_ex(dim, pos, vel, sh, delay)
+}
+
+priv fn scatter_vel(mut rng: u64) -> marrow.Vec3d {
+    let r1: u64 = splitmix64(mut rng)
+    let r2: u64 = splitmix64(mut rng)
+    let vx: f64 = (((r1 & 0xFFFFu64).to_f64() / 65535.0f64) - 0.5f64) * 0.4f64
+    let vz: f64 = (((r2 & 0xFFFFu64).to_f64() / 65535.0f64) - 0.5f64) * 0.4f64
+    marrow.Vec3d { x: vx, y: 0.2f64, z: vz }
+}
+
+priv fn find_session_idx(sessions: [ServerSession], player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].player_id == player_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn take_session(mut sessions: Vec<ServerSession>, idx: u64) -> ServerSession {
+    let last: u64 = sessions.len() - 1u64
+    if idx != last {
+        let tmp: ServerSession = sessions.pop() ?? make_dummy_session()
+        let out: ServerSession = std.mem.replace<ServerSession>(mut sessions[idx], move tmp)
+        return out
+    }
+    sessions.pop() ?? make_dummy_session()
+}
+
+priv fn make_dummy_session() -> ServerSession {
+    ServerSession {
+        player_id: 0u32, screen_rev: 0u32, dim: 0i32,
+        loc: .PlayerSlot { slot: 0u16 }, tier_idx: 0u8,
+        row_width: 9u8, num_rows: 1u8, cfg_cap: 9u16,
+        bag_item_hash: 0u64, bag_uuid: bag_uuid_zero(),
+        bag_meta_id: 0u32, prev_bag_meta_id: 0u32,
+        prev_bag_had_no_uuid: false, pending_bag_until_tick: 0u64,
+        bag: Vec.new<BagStack>(), carried: bag_stack_empty(),
+        state_seq: 0u32, sent_meta_hashes: Vec.new<u64>(),
+        last_inv_handles: Vec.new<marrow.StackHandle>(),
+        pending_inv: Vec.new<PendingSlotWrite>(),
+    }
+}
+
+/// Closes `player_id`'s active `ServerSession` (if any), refunding any carried stack
+/// safely into the player's inventory (or dropping overflow in-world).
+/// NEVER writes stale backpack contents back to the backpack slot.
+priv fn close_player_session(
+    mut st: LiveState,
+    player_id: u32,
+    notify_client: bool,
+    force_drop_carried: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(idx) = find_session_idx(st.sessions.view_of(), player_id) else {
+        return
+    }
+    let sess: ServerSession = take_session(mut st.sessions, idx)
+    let rev: u32 = sess.screen_rev
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let drop_pos: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + 0.5f64, z: pos.z }
+    let zero_vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+
+    if !bag_stack_is_empty(sess.carried) {
+        if force_drop_carried {
+            let _ = spawn_drop_stack(dim, drop_pos, scatter_vel(mut st.rng_state), sess.carried, DROP_PICKUP_DELAY)
+        } else {
+            let tick: u64 = marrow.Core.tick()
+            let (_before_h, before_inv): (Vec<marrow.StackHandle>, Vec<BagStack>) = read_session_inv(st.hashes, mut sess, tick)
+            let after_inv: Vec<BagStack> = bag_stacks_clone(before_inv.view_of())
+            let car: BagStack = bag_stack_clone(sess.carried)
+            let overflow: Vec<BagStack> = refund_carried(sess.loc, mut after_inv, mut car)
+            let i: u64 = 0u64
+            while i < PLAYER_MAIN_SLOTS {
+                if !bag_stack_eq(before_inv[i], after_inv[i]) {
+                    let ok: bool = match intern_mcp1_server(after_inv[i].mcp1.view_of()) {
+                        .Some(mid) => marrow.WorldWrite.set_player_slot(
+                            player_id, i.to_u16(), make_stack_handle(after_inv[i].item_hash, after_inv[i].count, mid),
+                        ),
+                        .None => false,
+                    }
+                    if !ok {
+                        // Drop only the delta we could not insert into slot `i`.
+                        let prev_c: u32 = if bag_stack_is_empty(before_inv[i]) { 0u32 } else { before_inv[i].count }
+                        if after_inv[i].count > prev_c {
+                            let delta: BagStack = bag_stack_with_count(after_inv[i], after_inv[i].count - prev_c)
+                            let _ = spawn_drop_stack(dim, drop_pos, zero_vel, delta, 0i32)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            let d: u64 = 0u64
+            while d < overflow.len() {
+                let _ = spawn_drop_stack(dim, drop_pos, zero_vel, overflow[d], 0i32)
+                d += 1u64
+            }
+        }
+    }
+
+    if notify_client {
+        send_s2c(player_id, st.hashes.chan_s2c, .CloseSession { screen_rev: rev })
+        let _ = marrow.WorldWrite.close_screen(player_id)
+    }
+}
+
+/// Verifies the exact open backpack UUID is still in `sess.loc`.
+/// Returns `false` if the backpack vanished, was replaced, or became unreadable.
+priv fn verify_and_refresh_session_bag(
+    hashes: CachedHashes,
+    mut sess: ServerSession,
+    tick: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let .PlayerSlot { slot } = sess.loc else {
+        // Accessory-slot verification connects via `Core.service_call` once `GAP-INMIS-03` snapshot lands.
+        return false
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(sess.player_id, slot)
+    if marrow.stack_handle_is_empty(sh) || sh.key.bits != sess.bag_item_hash || sh.amount != 1i64 {
+        return false
+    }
+    let mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if mid == META_ID_INVALID {
+        return false
+    }
+    if mid == sess.bag_meta_id {
+        sess.pending_bag_until_tick = 0u64
+        sess.prev_bag_had_no_uuid = false
+        return true
+    }
+    // Tolerate a 1..4 tick in-flight mirror echo of our own just-written `set_player_slot`.
+    if tick <= sess.pending_bag_until_tick && mid == sess.prev_bag_meta_id {
+        if sess.prev_bag_had_no_uuid {
+            return true
+        }
+        let u_old: Option<BagUuid> = read_bag_uuid_from_meta(mid, hashes)
+        if verify_open_bag(sess.bag_item_hash, sess.bag_uuid, sh.key.bits, 1u32, mid, u_old) {
+            return true
+        }
+        return false
+    }
+    // Mirror moved to a new `meta_id`: verify it is still the exact same UUID!
+    let actual_uuid: Option<BagUuid> = read_bag_uuid_from_meta(mid, hashes)
+    if !verify_open_bag(sess.bag_item_hash, sess.bag_uuid, sh.key.bits, 1u32, mid, actual_uuid) {
+        return false
+    }
+    // Same UUID, externally updated components (e.g. sibling edit): reload `inmis:backpack`.
+    match read_comp_bytes(mid, hashes.comp_backpack, false) {
+        .Ok { bytes } => {
+            let .Some(data) = decode_bag_data(bytes.view_of()) else { return false }
+            let min_len: u64 = bag_data_min_len(data)
+            let (_nr, total): (u8, u64) = effective_bag_rows(sess.row_width, sess.num_rows, min_len)
+            sess.bag = hydrate_bag_slots(hashes, data, total)
+            sess.bag_meta_id = mid
+            sess.pending_bag_until_tick = 0u64
+            sess.prev_bag_had_no_uuid = false
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn open_backpack_session(
+    mut st: LiveState,
+    player_id: u32,
+    loc: BagLocation,
+    play_sound: bool,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let (alive_ok, _is_creative): (bool, bool) = player_state_ok(player_id)
+    if !alive_ok {
+        return false
+    }
+    let .PlayerSlot { slot } = loc else {
+        return false
+    }
+    if slot.to_u64() >= PLAYER_INV_SLOTS {
+        return false
+    }
+    // Close any prior session cleanly (refunding carried stack first).
+    close_player_session(mut st, player_id, false, false)
+
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if marrow.stack_handle_is_empty(sh) || sh.amount != 1i64 {
+        return false
+    }
+    let item_hash: u64 = sh.key.bits
+    let .Some(tier_idx) = tier_index_for_hash(st.hashes, item_hash) else {
+        return false
+    }
+    let base_mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if base_mid == META_ID_INVALID {
+        return false
+    }
+
+    let (rw, cfg_rows): (u8, u8) = config_tier_dims(st.cfg, tier_idx)
+    let cfg_cap: u16 = rw.to_u16() * cfg_rows.to_u16()
+    let tick: u64 = marrow.Core.tick()
+
+    let bag_uuid: BagUuid = bag_uuid_zero()
+    let num_rows: u8 = cfg_rows
+    let bag_slots: Vec<BagStack> = Vec.new<BagStack>()
+    let cur_mid: u32 = base_mid
+    let prev_mid: u32 = base_mid
+    let prev_no_uuid: bool = false
+    let pending_until: u64 = 0u64
+
+    match read_comp_bytes(base_mid, st.hashes.comp_backpack, false) {
+        .Err => {
+            marrow.Core.log(.Warn, "[Inmis] Refused to open backpack with unreadable component data (player $player_id, slot $slot).")
+            return false
+        },
+        .Ok { bytes } => {
+            let .Some(data) = decode_bag_data(bytes.view_of()) else {
+                marrow.Core.log(.Warn, "[Inmis] Refused to open backpack with corrupt INMB payload (player $player_id, slot $slot).")
+                return false
+            }
+            bag_uuid = data.uuid
+            let (er, total): (u8, u64) = effective_bag_rows(rw, cfg_rows, bag_data_min_len(data))
+            num_rows = er
+            bag_slots = hydrate_bag_slots(st.hashes, data, total)
+            // Ensure `inmis:id` is also present for fast 16-byte UUID checks.
+            let id_buf: [u8; 16] = [0u8; 16]
+            if marrow.WorldRead.component_read(base_mid, st.hashes.comp_id, mut id_buf) != 16i64 {
+                let .Some(ov) = encode_bag_overlay_mcp1(bag_uuid, bag_slots.view_of()) else { return false }
+                let nmid: u32 = marrow.WorldWrite.component_merge(base_mid, ov.view_of())
+                if nmid == META_ID_INVALID { return false }
+                if !marrow.WorldWrite.set_player_slot(player_id, slot, make_stack_handle(item_hash, 1u32, nmid)) {
+                    return false
+                }
+                cur_mid = nmid
+                pending_until = tick + PENDING_MIRROR_TTL
+            }
+        },
+        .Absent => {
+            let existing_u: Option<BagUuid> = read_bag_uuid_from_meta(base_mid, st.hashes)
+            bag_uuid = match existing_u {
+                .Some(u) => u,
+                .None => gen_bag_uuid(mut st, player_id, slot.to_u64(), item_hash),
+            }
+            bag_slots = bag_stacks_empty(cfg_cap.to_u64())
+            let .Some(ov) = encode_bag_overlay_mcp1(bag_uuid, bag_slots.view_of()) else { return false }
+            let nmid: u32 = marrow.WorldWrite.component_merge(base_mid, ov.view_of())
+            if nmid == META_ID_INVALID { return false }
+            if !marrow.WorldWrite.set_player_slot(player_id, slot, make_stack_handle(item_hash, 1u32, nmid)) {
+                return false
+            }
+            cur_mid = nmid
+            prev_no_uuid = existing_u.is_none()
+            pending_until = tick + PENDING_MIRROR_TTL
+        },
+    }
+
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    if !marrow.WorldWrite.open_screen(player_id, BACKPACK_SCREEN_ID, dim, 0i32, 0i32, 0i32) {
+        return false
+    }
+
+    let rev: u32 = st.next_screen_rev
+    st.next_screen_rev = if rev == 0xFFFF_FFFFu32 { 1u32 } else { rev + 1u32 }
+    let title: str = read_custom_name(item_hash, cur_mid)
+    let snd_hash: u64 = if play_sound && st.cfg.play_sound {
+        config_tier_sound_hash(st.cfg, tier_idx)
+    } else {
+        0u64
+    }
+
+    let sess: ServerSession = ServerSession {
+        player_id: player_id
+        screen_rev: rev
+        dim: dim
+        loc: loc
+        tier_idx: tier_idx
+        row_width: rw
+        num_rows: num_rows
+        cfg_cap: cfg_cap
+        bag_item_hash: item_hash
+        bag_uuid: bag_uuid
+        bag_meta_id: cur_mid
+        prev_bag_meta_id: prev_mid
+        prev_bag_had_no_uuid: prev_no_uuid
+        pending_bag_until_tick: pending_until
+        bag: move bag_slots
+        carried: bag_stack_empty()
+        state_seq: 1u32
+        sent_meta_hashes: Vec.new<u64>()
+        last_inv_handles: Vec.new<marrow.StackHandle>()
+        pending_inv: Vec.new<PendingSlotWrite>()
+    }
+    let (inv_h, inv_s): (Vec<marrow.StackHandle>, Vec<BagStack>) = read_session_inv(st.hashes, mut sess, tick)
+    sess.last_inv_handles = move inv_h
+
+    send_s2c(player_id, st.hashes.chan_s2c, .OpenSession {
+        screen_rev: rev, tier_idx: tier_idx, row_width: rw, num_rows: num_rows,
+        cfg_cap: cfg_cap, loc: loc, bag_item_hash: item_hash, play_sound_hash: snd_hash,
+        title: move title,
+    })
+    send_full_session_sync(mut sess, st.hashes.chan_s2c, inv_s.view_of())
+    st.sessions.push(move sess)
+    true
+}
+
+/// Handles `inmis:ender_pouch` activation.
+/// Intentionally fails closed without creating a fake duplicate inventory until
+/// `GAP-INMIS-01` (`WorldWrite.open_player_ender_chest` / `open_vanilla_menu`) lands in Marrow core.
+priv fn try_open_ender_pouch(player_id: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.send_player_message(
+        player_id,
+        marrow.MSG_KIND_ACTIONBAR | marrow.MSG_FLAG_TRANSLATABLE,
+        "message.inmis.ender_pouch_blocked",
+    )
+}
+
+priv fn restamp_cloned_backpack_uuid(mut st: LiveState, player_id: u32, mut bs: BagStack) needs { marrow.Core, marrow.WorldRead } {
+    if bs.mcp1.len() == 0u64 {
+        return
+    }
+    let .Some(p) = component.decode_patch(bs.mcp1.view_of()) else { return }
+    let fresh: BagUuid = gen_bag_uuid(mut st, player_id, 0xC10Eu64, bs.item_hash)
+    let idb: [u8; 16] = encode_bag_uuid(fresh)
+    if p.get_payload(KEY_BACKPACK_COMP) is .Some(inmb) {
+        if inmb.len() >= INMB_HEADER_BYTES {
+            let copy: Vec<u8> = Vec.with_capacity<u8>(inmb.len())
+            let i: u64 = 0u64
+            while i < inmb.len() {
+                copy.push(inmb[i])
+                i += 1u64
+            }
+            wire.put_u64_le(mut copy.view_of_mut(), 8u64, fresh.hi)
+            wire.put_u64_le(mut copy.view_of_mut(), 16u64, fresh.lo)
+            p.set_key(KEY_BACKPACK_COMP, copy.view_of())
+        }
+    }
+    p.set_key(KEY_BACKPACK_ID, idb)
+    if component.encode_patch_checked(p) is .Some(enc) {
+        bs.mcp1 = move enc
+        bs.meta_id = 0u32
+    }
+}
+
+priv fn handle_slot_click(
+    mut st: LiveState,
+    player_id: u32,
+    screen_rev: u32,
+    target: SlotTarget,
+    move kind: ClickKind,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(idx) = find_session_idx(st.sessions.view_of(), player_id) else {
+        return
+    }
+    if st.sessions[idx].screen_rev != screen_rev {
+        return
+    }
+    let (alive_ok, is_creative): (bool, bool) = player_state_ok(player_id)
+    let cur_dim: i32 = marrow.WorldRead.player_dim(player_id)
+    if !alive_ok || cur_dim != st.sessions[idx].dim {
+        close_player_session(mut st, player_id, true, !alive_ok)
+        return
+    }
+    let tick: u64 = marrow.Core.tick()
+    let sess: ServerSession = take_session(mut st.sessions, idx)
+    if !verify_and_refresh_session_bag(st.hashes, mut sess, tick) {
+        // Backpack disappeared or was swapped externally: close, refund carried, NEVER write stale bag!
+        st.sessions.push(move sess)
+        close_player_session(mut st, player_id, true, false)
+        return
+    }
+
+    let (before_h, before_inv): (Vec<marrow.StackHandle>, Vec<BagStack>) = read_session_inv(st.hashes, mut sess, tick)
+    let next_bag: Vec<BagStack> = bag_stacks_clone(sess.bag.view_of())
+    let next_inv: Vec<BagStack> = bag_stacks_clone(before_inv.view_of())
+    let next_carried: BagStack = bag_stack_clone(sess.carried)
+
+    let out: ClickOutcome = apply_click(
+        st.cfg, st.hashes, sess.loc, is_creative,
+        mut next_bag, sess.cfg_cap, mut next_inv, mut next_carried,
+        target, kind,
+    )
+
+    if out.status == .TooLarge {
+        let _ = marrow.WorldWrite.send_player_message(
+            player_id,
+            marrow.MSG_KIND_ACTIONBAR | marrow.MSG_FLAG_TRANSLATABLE,
+            "message.inmis.too_large",
+        )
+        sess.state_seq += 1u32
+        send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+        st.sessions.push(move sess)
+        return
+    }
+    if out.status != .Applied {
+        if out.status == .Rejected {
+            sess.state_seq += 1u32
+            send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+        }
+        st.sessions.push(move sess)
+        return
+    }
+
+    if out.cloned_backpack {
+        restamp_cloned_backpack_uuid(mut st, player_id, mut next_carried)
+    }
+
+    // Phase 1: pre-encode & pre-intern all mutated components before writing a single slot.
+    let new_bag_mid: u32 = sess.bag_meta_id
+    if out.bag_dirty {
+        let .Some(ov) = encode_bag_overlay_mcp1(sess.bag_uuid, next_bag.view_of()) else {
+            let _ = marrow.WorldWrite.send_player_message(
+                player_id, marrow.MSG_KIND_ACTIONBAR | marrow.MSG_FLAG_TRANSLATABLE, "message.inmis.too_large",
+            )
+            sess.state_seq += 1u32
+            send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+            st.sessions.push(move sess)
+            return
+        }
+        let merged: u32 = marrow.WorldWrite.component_merge(sess.bag_meta_id, ov.view_of())
+        if merged == META_ID_INVALID {
+            let _ = marrow.WorldWrite.send_player_message(
+                player_id, marrow.MSG_KIND_ACTIONBAR | marrow.MSG_FLAG_TRANSLATABLE, "message.inmis.too_large",
+            )
+            sess.state_seq += 1u32
+            send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+            st.sessions.push(move sess)
+            return
+        }
+        new_bag_mid = merged
+    }
+
+    let inv_writes: Vec<(u16, marrow.StackHandle)> = Vec.new<(u16, marrow.StackHandle)>()
+    if out.inv_dirty {
+        let i: u64 = 0u64
+        while i < PLAYER_INV_SLOTS {
+            let su: u16 = i.to_u16()
+            if !is_player_slot_locked(sess.loc, su) && !bag_stack_eq(before_inv[i], next_inv[i]) {
+                let nh: marrow.StackHandle = if bag_stack_is_empty(next_inv[i]) {
+                    marrow.stack_handle_empty()
+                } else {
+                    let .Some(mid) = intern_mcp1_server(next_inv[i].mcp1.view_of()) else {
+                        sess.state_seq += 1u32
+                        send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+                        st.sessions.push(move sess)
+                        return
+                    }
+                    next_inv[i].meta_id = mid
+                    make_stack_handle(next_inv[i].item_hash, next_inv[i].count, mid)
+                }
+                inv_writes.push((su, nh))
+            }
+            i += 1u64
+        }
+    }
+
+    let drop_handles: Vec<marrow.StackHandle> = Vec.with_capacity<marrow.StackHandle>(out.drops.len())
+    let di: u64 = 0u64
+    while di < out.drops.len() {
+        let .Some(dmid) = intern_mcp1_server(out.drops[di].mcp1.view_of()) else {
+            sess.state_seq += 1u32
+            send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+            st.sessions.push(move sess)
+            return
+        }
+        drop_handles.push(make_stack_handle(out.drops[di].item_hash, out.drops[di].count, dmid))
+        di += 1u64
+    }
+
+    // Phase 2: commit backpack slot, then changed player slots, rolling back on any failure.
+    let .PlayerSlot { slot: bag_slot } = sess.loc else {
+        st.sessions.push(move sess)
+        return
+    }
+    let old_bag_handle: marrow.StackHandle = make_stack_handle(sess.bag_item_hash, 1u32, sess.bag_meta_id)
+    if out.bag_dirty {
+        let new_bh: marrow.StackHandle = make_stack_handle(sess.bag_item_hash, 1u32, new_bag_mid)
+        if !marrow.WorldWrite.set_player_slot(player_id, bag_slot, new_bh) {
+            sess.state_seq += 1u32
+            send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+            st.sessions.push(move sess)
+            return
+        }
+    }
+
+    let wi: u64 = 0u64
+    let write_failed: bool = false
+    while wi < inv_writes.len() {
+        let (su, nh): (u16, marrow.StackHandle) = inv_writes[wi]
+        if !marrow.WorldWrite.set_player_slot(player_id, su, nh) {
+            write_failed = true
+            break
+        }
+        wi += 1u64
+    }
+    if write_failed {
+        let ri: u64 = 0u64
+        while ri < wi {
+            let (su, _): (u16, marrow.StackHandle) = inv_writes[ri]
+            let _ = marrow.WorldWrite.set_player_slot(player_id, su, before_h[su.to_u64()])
+            ri += 1u64
+        }
+        if out.bag_dirty {
+            let _ = marrow.WorldWrite.set_player_slot(player_id, bag_slot, old_bag_handle)
+        }
+        sess.state_seq += 1u32
+        send_full_session_sync(mut sess, st.hashes.chan_s2c, before_inv.view_of())
+        st.sessions.push(move sess)
+        return
+    }
+
+    // Phase 3: spawn any dropped stacks.
+    if drop_handles.len() > 0u64 {
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        let dpos: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + 1.2f64, z: pos.z }
+        let k: u64 = 0u64
+        while k < drop_handles.len() {
+            let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.12f64, z: 0.25f64 }
+            let _ = marrow.WorldWrite.drop_item_ex(cur_dim, dpos, vel, drop_handles[k], DROP_PICKUP_DELAY)
+            k += 1u64
+        }
+    }
+
+    // Phase 4: update session state, pending-mirror guards, and sync client.
+    let updated_h: Vec<marrow.StackHandle> = before_h
+    if out.bag_dirty {
+        sess.prev_bag_meta_id = sess.bag_meta_id
+        sess.prev_bag_had_no_uuid = false
+        sess.bag_meta_id = new_bag_mid
+        sess.pending_bag_until_tick = tick + PENDING_MIRROR_TTL
+        updated_h[bag_slot.to_u64()] = make_stack_handle(sess.bag_item_hash, 1u32, new_bag_mid)
+        next_inv[bag_slot.to_u64()].meta_id = new_bag_mid
+        if read_comp_bytes(new_bag_mid, 0u64, false) is .Ok { bytes } {
+            next_inv[bag_slot.to_u64()].mcp1 = move bytes
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < inv_writes.len() {
+        let (su, nh): (u16, marrow.StackHandle) = inv_writes[pi]
+        let old_h: marrow.StackHandle = updated_h[su.to_u64()]
+        record_pending_slot(mut sess, su, tick + PENDING_MIRROR_TTL, old_h, nh, next_inv[su.to_u64()])
+        updated_h[su.to_u64()] = nh
+        pi += 1u64
+    }
+    if !bag_stack_is_empty(next_carried) && next_carried.mcp1.len() > 0u64 {
+        if intern_mcp1_server(next_carried.mcp1.view_of()) is .Some(cmid) {
+            next_carried.meta_id = cmid
+        }
+    }
+    sess.bag = move next_bag
+    sess.carried = move next_carried
+    sess.last_inv_handles = move updated_h
+    sess.state_seq += 1u32
+    send_full_session_sync(mut sess, st.hashes.chan_s2c, next_inv.view_of())
+    st.sessions.push(move sess)
+}
+
+priv fn handle_open_keybind(
+    mut st: LiveState,
+    player_id: u32,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let (alive_ok, _): (bool, bool) = player_state_ok(player_id)
+    if !alive_ok {
+        return
+    }
+    let inv_h: [u64; 41] = [0u64; 41]
+    let i: u64 = 0u64
+    while i < PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, i.to_u16())
+        if !marrow.stack_handle_is_empty(sh) {
+            inv_h[i] = sh.key.bits
+        }
+        i += 1u64
+    }
+    // `accessories` slot query plugs in here via `Core.service_call` once `GAP-INMIS-03` snapshot lands.
+    let acc_empty: [AccSlotEntry; 0] = []
+    match select_keybind_target(st.cfg, st.hashes, acc_empty, inv_h) {
+        .None => {},
+        .Backpack { loc } => {
+            let _ = open_backpack_session(mut st, player_id, loc, true)
+        },
+        .EnderPouch => {
+            try_open_ender_pouch(player_id)
+        },
+    }
+}
+
+priv fn is_remote_server() -> bool needs { marrow.Ui } {
+    let empty: [u8; 0] = []
+    marrow.Ui.server_address(mut empty) > 0u32
+}
+
+priv fn commit_config_draft(mut st: LiveState) needs { marrow.Save, marrow.Ui } {
+    if !st.cfg_screen.color_valid {
+        return
+    }
+    let next: Config = config_clone(st.cfg_screen.draft)
+    if is_remote_server() {
+        // Save client-local preferences immediately; route gameplay changes through `/inmis` (op >= 2).
+        st.cfg.play_sound = next.play_sound
+        st.cfg.trinket_rendering = next.trinket_rendering
+        st.cfg.gui_title_color = next.gui_title_color.clone()
+        st.cfg.gui_title_rgba = next.gui_title_rgba
+        config_save(st.cfg)
+        if next.disable_shulkers != st.cfg.disable_shulkers {
+            let v: str = if next.disable_shulkers { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set disableShulkers $v")
+        }
+        if next.unstackables_only != st.cfg.unstackables_only {
+            let v: str = if next.unstackables_only { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set unstackablesOnly $v")
+        }
+        if next.require_armor_trinket_to_open != st.cfg.require_armor_trinket_to_open {
+            let v: str = if next.require_armor_trinket_to_open { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set requireArmorTrinketToOpen $v")
+        }
+        if next.allow_backpacks_in_chestplate != st.cfg.allow_backpacks_in_chestplate {
+            let v: str = if next.allow_backpacks_in_chestplate { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set allowBackpacksInChestplate $v")
+        }
+        if next.enable_trinket_compatibility != st.cfg.enable_trinket_compatibility {
+            let v: str = if next.enable_trinket_compatibility { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set enableTrinketCompatibility $v")
+        }
+        if next.spill_armor_backpacks_on_death != st.cfg.spill_armor_backpacks_on_death {
+            let v: str = if next.spill_armor_backpacks_on_death { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set spillArmorBackpacksOnDeath $v")
+        }
+        if next.spill_main_backpacks_on_death != st.cfg.spill_main_backpacks_on_death {
+            let v: str = if next.spill_main_backpacks_on_death { "true" } else { "false" }
+            let _ = marrow.Ui.send_chat("/inmis set spillMainBackpacksOnDeath $v")
+        }
+        return
+    }
+    st.cfg = move next
+    config_save(st.cfg)
+}
+
+priv fn clear_all_session_state(mut st: LiveState) {
+    st.sessions.clear()
+    client_backpack_screen_reset(mut st.screen)
+    config_screen_reset(mut st.cfg_screen)
+    st.pending_cfg_open_ticks = 0u8
+    st.client_cfg_requested = false
+    st.prev_esc_down = false
+    st.prev_e_down = false
+}
+
+// ---------------------------------------------------------------------------
+// Public Marrow lifecycle hooks
+// ---------------------------------------------------------------------------
+
+/// Initializes Inmis state, seeds the UUID PRNG, and loads `config/inmis.bcfg`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    sl[0u64].rng_state = sl[0u64].rng_state ^ marrow.Core.rng_seed() ^ marrow.Core.wall_time_ns() ^ marrow.Core.monotonic_ns()
+    clear_all_session_state(mut sl[0u64])
+}
+
+/// Clears all session-only UI and server session state on shutdown.
+pub fn on_shutdown() needs { marrow.Core } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    clear_all_session_state(mut sl[0u64])
+}
+
+/// Reloads config and clears all session-only UI state on world load (prevents ghost screens).
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    sl[0u64].rng_state = sl[0u64].rng_state ^ marrow.Core.rng_seed() ^ marrow.Core.wall_time_ns()
+    clear_all_session_state(mut sl[0u64])
+}
+
+/// Reloads `config/inmis.bcfg` and broadcasts gameplay settings to connected players.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].cfg = config_load()
+    broadcast_config(sl[0u64])
+}
+
+/// Sends the server-authoritative `ConfigSync` packet when a player joins.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    send_s2c(ev.player_id, sl[0u64].hashes.chan_s2c, .ConfigSync { cfg: config_clone(sl[0u64].cfg) })
+}
+
+/// Closes any open `BackpackScreen` session and refunds its carried stack when a player leaves.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    close_player_session(mut sl[0u64], ev.player_id, false, false)
+    rate_limiter_remove(mut sl[0u64].rate_limiter, ev.player_id)
+}
+
+/// Closes any open `BackpackScreen` (dropping carried stack) and spills configured
+/// backpack contents on death when `!ev.keep_inventory` (matches upstream `PlayerDropMixin`).
+pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs {
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net
+} {
+    if ev.player_id == 0u32 {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let pid: u32 = ev.player_id
+
+    // Always close an open backpack session on death (refund to inv if keepInventory, else drop).
+    close_player_session(mut sl[0u64], pid, true, !ev.keep_inventory)
+
+    if ev.keep_inventory || (!sl[0u64].cfg.spill_armor_backpacks_on_death && !sl[0u64].cfg.spill_main_backpacks_on_death) {
+        return
+    }
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        if v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return
+        }
+    }
+
+    let inv_h: [u64; 41] = [0u64; 41]
+    let i: u64 = 0u64
+    while i < PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, i.to_u16())
+        if !marrow.stack_handle_is_empty(sh) {
+            inv_h[i] = sh.key.bits
+        }
+        i += 1u64
+    }
+    let to_spill: Vec<u16> = plan_death_spill_slots(sl[0u64].cfg, sl[0u64].hashes, ev.keep_inventory, inv_h)
+    let dpos: marrow.Vec3d = marrow.Vec3d { x: ev.pos.x, y: ev.pos.y + 0.5f64, z: ev.pos.z }
+    let si: u64 = 0u64
+    while si < to_spill.len() {
+        let slot: u16 = to_spill[si]
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+        if !marrow.stack_handle_is_empty(sh) && sh.amount == 1i64 {
+            let mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if mid != META_ID_INVALID {
+                let data_opt: Option<BagData> = read_bag_data_from_meta(mid, sl[0u64].hashes.comp_backpack)
+                let wiped_mid: Option<u32> = if mid == component.META_ID_EMPTY {
+                    .Some(component.META_ID_EMPTY)
+                } else {
+                    match read_comp_bytes(mid, 0u64, false) {
+                        .Ok { bytes } => match build_wiped_bag_mcp1(bytes.view_of()) {
+                            .Some(wm) => intern_mcp1_server(wm.view_of()),
+                            .None => .None,
+                        },
+                        .Absent => .Some(component.META_ID_EMPTY),
+                        .Err => .None,
+                    }
+                }
+                // Pre-intern all child stacks before clearing the slot so nothing can be voided.
+                let child_handles: Vec<marrow.StackHandle> = Vec.new<marrow.StackHandle>()
+                let children_ok: bool = true
+                if data_opt is .Some(bd) {
+                    let ei: u64 = 0u64
+                    while ei < bd.entries.len() {
+                        match intern_mcp1_server(bd.entries[ei].mcp1.view_of()) {
+                            .Some(cmid) => child_handles.push(make_stack_handle(bd.entries[ei].item_hash, bd.entries[ei].count, cmid)),
+                            .None => {
+                                children_ok = false
+                                break
+                            },
+                        }
+                        ei += 1u64
+                    }
+                }
+                if children_ok {
+                    if wiped_mid is .Some(wmid) {
+                        if marrow.WorldWrite.set_player_slot(pid, slot, marrow.stack_handle_empty()) {
+                            let ci: u64 = 0u64
+                            while ci < child_handles.len() {
+                                let vel: marrow.Vec3d = scatter_vel(mut sl[0u64].rng_state)
+                                let _ = marrow.WorldWrite.drop_item_ex(ev.dim, dpos, vel, child_handles[ci], -1i32)
+                                ci += 1u64
+                            }
+                            let bsh: marrow.StackHandle = make_stack_handle(sh.key.bits, 1u32, wmid)
+                            let bvel: marrow.Vec3d = scatter_vel(mut sl[0u64].rng_state)
+                            let _ = marrow.WorldWrite.drop_item_ex(ev.dim, dpos, bvel, bsh, -1i32)
+                        }
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+}
+
+/// Server-side item right-click hook: opens a held backpack (main hand or offhand,
+/// respecting `requireArmorTrinketToOpen`) or handles `inmis:ender_pouch`.
+/// Ignores `useOn` (`face <= 5`) so interactive blocks (chests, crafting tables,
+/// cauldrons) work normally while air and non-interactive blocks fall through to `use`.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let ignored: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+        | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK
+        | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_USE_FIRST
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME
+        | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    if ev.player_id == 0u32 || (ev.flags & ignored) != 0u32 || ev.face <= 5u8 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    let is_bp: bool = is_backpack_hash(sl[0u64].hashes, ev.item_hash)
+    let is_ep: bool = ev.item_hash == sl[0u64].hashes.ender_pouch
+    if !is_bp && !is_ep {
+        return
+    }
+    let slot: u16 = if (ev.flags & EV_OFFHAND) != 0u32 {
+        SLOT_OFFHAND
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64())
+        if sel > 8u32 { return }
+        sel.to_u16()
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if marrow.stack_handle_is_empty(sh) || sh.key.bits != ev.item_hash {
+        return
+    }
+    if is_ep {
+        marrow.Core.cancel_event()
+        try_open_ender_pouch(ev.player_id)
+        return
+    }
+    if sl[0u64].cfg.require_armor_trinket_to_open {
+        return
+    }
+    if open_backpack_session(mut sl[0u64], ev.player_id, .PlayerSlot { slot: slot }, true) {
+        marrow.Core.cancel_event()
+    }
+}
+
+/// Server tick: fast-exits with zero work when no backpack is open; otherwise
+/// verifies each open backpack UUID is still in its tracked slot and syncs
+/// external player-inventory changes (such as item pickups or `/give`).
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].sessions.is_empty() {
+        return
+    }
+    let tick: u64 = marrow.Core.tick()
+    let to_close: Vec<(u32, bool)> = Vec.new<(u32, bool)>()
+    let i: u64 = 0u64
+    while i < sl[0u64].sessions.len() {
+        let pid: u32 = sl[0u64].sessions[i].player_id
+        let (alive_ok, _): (bool, bool) = player_state_ok(pid)
+        let dim_ok: bool = marrow.WorldRead.player_dim(pid) == sl[0u64].sessions[i].dim
+        if !alive_ok || !dim_ok {
+            to_close.push((pid, !alive_ok))
+        } else {
+            let h: CachedHashes = sl[0u64].hashes
+            let ok: bool = verify_and_refresh_session_bag(h, mut sl[0u64].sessions[i], tick)
+            if !ok {
+                to_close.push((pid, false))
+            } else if (tick % 2u64) == 0u64 {
+                // Check if any player inventory slot changed externally.
+                let changed: bool = false
+                let s: u64 = 0u64
+                while s < PLAYER_INV_SLOTS {
+                    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s.to_u16())
+                    if s >= sl[0u64].sessions[i].last_inv_handles.len()
+                        || !handle_eq(cur, sl[0u64].sessions[i].last_inv_handles[s])
+                    {
+                        changed = true
+                        break
+                    }
+                    s += 1u64
+                }
+                if changed {
+                    let (nh, ns): (Vec<marrow.StackHandle>, Vec<BagStack>) = read_session_inv(h, mut sl[0u64].sessions[i], tick)
+                    let really_changed: bool = false
+                    let k: u64 = 0u64
+                    while k < PLAYER_INV_SLOTS {
+                        if k >= sl[0u64].sessions[i].last_inv_handles.len()
+                            || !handle_eq(nh[k], sl[0u64].sessions[i].last_inv_handles[k])
+                        {
+                            really_changed = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if really_changed {
+                        sl[0u64].sessions[i].last_inv_handles = move nh
+                        sl[0u64].sessions[i].state_seq += 1u32
+                        send_full_session_sync(mut sl[0u64].sessions[i], h.chan_s2c, ns.view_of())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < to_close.len() {
+        let (pid, drop_car): (u32, bool) = to_close[ci]
+        close_player_session(mut sl[0u64], pid, true, drop_car)
+        ci += 1u64
+    }
+}
+
+/// Server-side C2S packet handler (rate-limited, bounded, fail-closed).
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let ch: u64 = sl[0u64].hashes.chan_c2s
+    let tick: u64 = marrow.Core.tick()
+    let n: u32 = 0u32
+    while n < MAX_C2S_DRAIN {
+        let .Some((sender_id, plen)) = marrow.Net.recv(ch, mut sl[0u64].c2s_buf.view_of_mut()) else {
+            break
+        }
+        n += 1u32
+        if sender_id == 0u32 || plen.to_u64() > MAX_C2S_BYTES {
+            continue
+        }
+        if !rate_limiter_allow(mut sl[0u64].rate_limiter, sender_id, tick) {
+            continue
+        }
+        let .Some(pkt) = decode_c2s(sl[0u64].c2s_buf.view_of()[0u64..plen.to_u64()]) else {
+            continue
+        }
+        match pkt {
+            .OpenKeybind => handle_open_keybind(mut sl[0u64], sender_id),
+            .SlotClick { screen_rev, target, kind } => {
+                handle_slot_click(mut sl[0u64], sender_id, screen_rev, target, move kind)
+            },
+            .ScreenClose { screen_rev } => {
+                if find_session_idx(sl[0u64].sessions.view_of(), sender_id) is .Some(idx) {
+                    if screen_rev == 0u32 || sl[0u64].sessions[idx].screen_rev == screen_rev {
+                        close_player_session(mut sl[0u64], sender_id, false, false)
+                    }
+                }
+            },
+            .RequestConfig => {
+                send_s2c(sender_id, sl[0u64].hashes.chan_s2c, .ConfigSync { cfg: config_clone(sl[0u64].cfg) })
+            },
+        }
+    }
+}
+
+/// Client-side S2C packet handler: applies config sync, opens/updates/closes `BackpackScreen`,
+/// interns redacted child `MCP1` patches, and plays the configured open sound.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let ch: u64 = sl[0u64].hashes.chan_s2c
+    let n: u32 = 0u32
+    while n < MAX_S2C_DRAIN {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut sl[0u64].s2c_buf.view_of_mut()) else {
+            break
+        }
+        n += 1u32
+        if plen.to_u64() > MAX_S2C_BYTES {
+            continue
+        }
+        let .Some(pkt) = decode_s2c(sl[0u64].s2c_buf.view_of()[0u64..plen.to_u64()]) else {
+            continue
+        }
+        match pkt {
+            .ConfigSync { cfg } => {
+                if is_remote_server() {
+                    config_apply_server_sync(mut sl[0u64].cfg, cfg)
+                }
+                sl[0u64].client_cfg_requested = true
+            },
+            .OpenSession { screen_rev, tier_idx, row_width, num_rows, cfg_cap, loc, bag_item_hash, play_sound_hash, title } => {
+                client_backpack_screen_reset(mut sl[0u64].screen)
+                sl[0u64].screen.open = true
+                sl[0u64].screen.host_seen_open = false
+                sl[0u64].screen.open_grace_ticks = OPEN_GRACE_TICKS
+                sl[0u64].screen.screen_rev = screen_rev
+                sl[0u64].screen.tier_idx = tier_idx
+                sl[0u64].screen.row_width = row_width
+                sl[0u64].screen.num_rows = num_rows
+                sl[0u64].screen.cfg_cap = cfg_cap
+                sl[0u64].screen.loc = loc
+                sl[0u64].screen.bag_item_hash = bag_item_hash
+                sl[0u64].screen.custom_title = move title
+                if play_sound_hash != 0u64 && sl[0u64].cfg.play_sound {
+                    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                    let _ = marrow.Ui.play_client_sound(
+                        play_sound_hash, marrow.SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, true, zero,
+                    )
+                }
+            },
+            .SyncSlots { screen_rev, state_seq, reset_all, carried, entries } => {
+                if sl[0u64].screen.open && sl[0u64].screen.screen_rev == screen_rev && state_seq >= sl[0u64].screen.state_seq {
+                    sl[0u64].screen.state_seq = state_seq
+                    if reset_all {
+                        let bi: u64 = 0u64
+                        while bi < sl[0u64].screen.bag.len() {
+                            sl[0u64].screen.bag[bi] = wire_stack_empty()
+                            bi += 1u64
+                        }
+                        let ii: u64 = 0u64
+                        while ii < sl[0u64].screen.inv.len() {
+                            sl[0u64].screen.inv[ii] = wire_stack_empty()
+                            ii += 1u64
+                        }
+                    }
+                    sl[0u64].screen.carried = carried
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let (code, ws): (u16, WireStack) = entries[ei]
+                        if code < SLOT_CODE_PLAYER_BASE {
+                            sl[0u64].screen.bag[code.to_u64()] = ws
+                        } else {
+                            let ps: u64 = (code - SLOT_CODE_PLAYER_BASE).to_u64()
+                            if ps < PLAYER_INV_SLOTS {
+                                sl[0u64].screen.inv[ps] = ws
+                            }
+                        }
+                        ei += 1u64
+                    }
+                }
+            },
+            .SyncSlotMeta { screen_rev, slot_code: _sc, meta_hash, mcp1 } => {
+                if sl[0u64].screen.open && sl[0u64].screen.screen_rev == screen_rev && mcp1.len() > 0u64 {
+                    let cmid: u32 = intern_child_meta_client(mcp1.view_of())
+                    if cmid != 0u32 {
+                        client_meta_cache_put(mut sl[0u64].screen, meta_hash, cmid)
+                    }
+                }
+            },
+            .CloseSession { screen_rev } => {
+                if sl[0u64].screen.open && (screen_rev == 0u32 || sl[0u64].screen.screen_rev == screen_rev) {
+                    client_backpack_screen_reset(mut sl[0u64].screen)
+                    if marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == BACKPACK_SCREEN_ID.to_u32() {
+                        let _ = marrow.Ui.close_local_screen()
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn poll_close_keys(mut st: LiveState) needs { marrow.Ui, marrow.Input, marrow.Net } {
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE) || marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+    let esc_edge: bool = esc_down && !st.prev_esc_down
+    st.prev_esc_down = esc_down
+
+    let e_down: bool = marrow.Input.key_down(marrow.KEY_E) || marrow.Input.key_just_pressed(marrow.KEY_E)
+    let e_edge: bool = e_down && !st.prev_e_down
+    st.prev_e_down = e_down
+
+    let scr_open: bool = marrow.Ui.gui_screen_open()
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+
+    if st.cfg_screen.open && scr_open && scr_id == CONFIG_SCREEN_ID.to_u32() {
+        if esc_edge {
+            if st.cfg_screen.any_text_focused {
+                marrow.Ui.set_focus(0u64)
+                st.cfg_screen.any_text_focused = false
+            } else {
+                config_screen_reset(mut st.cfg_screen)
+                let _ = marrow.Ui.close_local_screen()
+            }
+        }
+        return
+    }
+
+    if st.screen.open && scr_open && scr_id == BACKPACK_SCREEN_ID.to_u32() {
+        if esc_edge || e_edge {
+            let rev: u32 = st.screen.screen_rev
+            client_backpack_screen_reset(mut st.screen)
+            let _ = marrow.Ui.close_local_screen()
+            send_c2s(st.hashes.chan_c2s, .ScreenClose { screen_rev: rev })
+        }
+    }
+}
+
+/// Client tick: polls `key.inmis.open_backpack` via `Input.keybind_just_pressed`,
+/// refreshes the item-ID cache once, and keeps client screen sessions synced with the host.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Data, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if !sl[0u64].item_cache.loaded {
+        item_id_cache_refresh(mut sl[0u64].item_cache)
+    }
+
+    if sl[0u64].pending_cfg_open_ticks > 0u8 {
+        if !marrow.Ui.gui_screen_open() && marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+            let c: Config = config_clone(sl[0u64].cfg)
+            config_screen_begin(mut sl[0u64].cfg_screen, c)
+            sl[0u64].pending_cfg_open_ticks = 0u8
+        } else {
+            sl[0u64].pending_cfg_open_ticks -= 1u8
+        }
+    }
+
+    let scr_open: bool = marrow.Ui.gui_screen_open()
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+
+    if sl[0u64].screen.open {
+        if scr_open && scr_id == BACKPACK_SCREEN_ID.to_u32() {
+            sl[0u64].screen.host_seen_open = true
+            sl[0u64].screen.open_grace_ticks = 0u8
+        } else if !sl[0u64].screen.host_seen_open && sl[0u64].screen.open_grace_ticks > 0u8 {
+            sl[0u64].screen.open_grace_ticks -= 1u8
+        } else {
+            let rev: u32 = sl[0u64].screen.screen_rev
+            client_backpack_screen_reset(mut sl[0u64].screen)
+            send_c2s(sl[0u64].hashes.chan_c2s, .ScreenClose { screen_rev: rev })
+        }
+    }
+
+    if sl[0u64].cfg_screen.open {
+        if scr_open && scr_id == CONFIG_SCREEN_ID.to_u32() {
+            sl[0u64].cfg_screen.host_seen_open = true
+            sl[0u64].cfg_screen.open_grace_ticks = 0u8
+        } else if !sl[0u64].cfg_screen.host_seen_open && sl[0u64].cfg_screen.open_grace_ticks > 0u8 {
+            sl[0u64].cfg_screen.open_grace_ticks -= 1u8
+        } else {
+            config_screen_reset(mut sl[0u64].cfg_screen)
+        }
+    }
+
+    poll_close_keys(mut sl[0u64])
+
+    // Upstream `InmisKeybinds`: open backpack on `key.inmis.open_backpack` (default `B`) when in-game.
+    if !scr_open && !sl[0u64].screen.open && marrow.Input.keybind_just_pressed(sl[0u64].hashes.keybind_open) {
+        send_c2s(sl[0u64].hashes.chan_c2s, .OpenKeybind)
+    }
+
+    flush_client_outbox(mut sl[0u64])
+}
+
+/// Client input hook: handles responsive `Escape` (two-step in config) and `E` close.
+pub fn on_input() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    poll_close_keys(mut sl[0u64])
+    flush_client_outbox(mut sl[0u64])
+}
+
+/// Client 2D HUD/screen hook: draws `BackpackScreen` or `/inmis config` strictly
+/// while its matching `MarrowScreen` is active (zero leak onto title/pause/chat).
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Assets, marrow.Save, marrow.Net } {
+    if !marrow.Ui.gui_screen_open() {
+        return
+    }
+    let scr_id: u32 = marrow.Ui.gui_screen_id()
+    if scr_id != BACKPACK_SCREEN_ID.to_u32() && scr_id != CONFIG_SCREEN_ID.to_u32() {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<StateAnchor>() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if scr_id == BACKPACK_SCREEN_ID.to_u32() && sl[0u64].screen.open {
+        sl[0u64].screen.host_seen_open = true
+        let h: CachedHashes = sl[0u64].hashes
+        let cfg_copy: Config = config_clone(sl[0u64].cfg)
+        let cache: ItemIdCache = std.mem.replace<ItemIdCache>(mut sl[0u64].item_cache, item_id_cache_new())
+        render_backpack_screen(mut sl[0u64].screen, cfg_copy, h, cache)
+        sl[0u64].item_cache = move cache
+        flush_client_outbox(mut sl[0u64])
+    } else if scr_id == CONFIG_SCREEN_ID.to_u32() && sl[0u64].cfg_screen.open {
+        sl[0u64].cfg_screen.host_seen_open = true
+        let act: ConfigScreenAction = render_config_screen(mut sl[0u64].cfg_screen)
+        match act {
+            .None => {},
+            .SaveAndClose => {
+                commit_config_draft(mut sl[0u64])
+                config_screen_reset(mut sl[0u64].cfg_screen)
+                let _ = marrow.Ui.close_local_screen()
+            },
+            .Cancel => {
+                config_screen_reset(mut sl[0u64].cfg_screen)
+                let _ = marrow.Ui.close_local_screen()
+            },
+        }
+    }
+}
+
+/// Client item tooltip hook (`HOOK_ITEM_TOOLTIP`): renders backpack contents summary
+/// and optional Shift inline icon-grid preview, plus the Ender Pouch hint.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES {
+        return
+    }
+    let hide: bool = (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32
+    let creative: bool = (ctx.flags & marrow.TOOLTIP_FLAG_CREATIVE) != 0u32
+    if hide && !creative {
+        return
+    }
+    let (cfg, hashes): (Config, CachedHashes) = match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let h: CachedHashes = sl[0u64].hashes
+            if !is_backpack_hash(h, ctx.item_hash) && ctx.item_hash != h.ender_pouch {
+                marrow.state_release<StateAnchor>(move lease)
+                return
+            }
+            let c: Config = config_clone(sl[0u64].cfg)
+            marrow.state_release<StateAnchor>(move lease)
+            (c, h)
+        },
+        _ => {
+            let h: CachedHashes = cached_hashes_new()
+            if !is_backpack_hash(h, ctx.item_hash) && ctx.item_hash != h.ender_pouch {
+                return
+            }
+            (config_default(), h)
+        },
+    }
+    let inmb: Option<Vec<u8>> = if ctx.item_hash == hashes.ender_pouch {
+        .None
+    } else {
+        match read_comp_bytes(ctx.meta_id, hashes.comp_backpack, false) {
+            .Ok { bytes } => .Some(move bytes),
+            _ => .None,
+        }
+    }
+    render_inmis_item_tooltip(cfg, hashes, ctx, inmb)
+}
+
+/// Client command hook: intercepts `/inmis config` to open the native config screen.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    if !is_inmis_config_command(ev.text) {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        let c: Config = config_clone(sl[0u64].cfg)
+        config_screen_begin(mut sl[0u64].cfg_screen, c)
+        sl[0u64].pending_cfg_open_ticks = 0u8
+    } else {
+        sl[0u64].pending_cfg_open_ticks = 20u8
+    }
+}
+
+/// Server command hook: evaluates `/inmis` subcommands (enforcing `perm_level >= 2` on writes).
+pub fn on_command_exec() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    if !is_inmis_command(ev.text) {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<StateAnchor>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let rep: CommandReply = eval_inmis_command(mut sl[0u64].cfg, ev.text, ev.perm_level)
+    if rep.is_client_config {
+        marrow.Core.cancel_event()
+        return
+    }
+    marrow.Core.cancel_event()
+    if rep.reload {
+        sl[0u64].cfg = config_load()
+        broadcast_config(sl[0u64])
+    } else if rep.save_and_sync {
+        config_save(sl[0u64].cfg)
+        broadcast_config(sl[0u64])
+    }
+    if !rep.message.is_empty() {
+        if ev.sender_id != 0u32 {
+            let _ = marrow.WorldWrite.send_player_message(ev.sender_id, marrow.MSG_KIND_SYSTEM, rep.message)
+        } else {
+            marrow.Core.log(.Info, rep.message)
+        }
+    }
+}

@@ -1,0 +1,427 @@
+namespace inmis
+
+// Canonical identifiers, built-in backpack tier metadata, precomputed `xxh64`
+// hashes, and declarative `MCNT` + `MITX` content registration for the
+// unofficial Marrow port of Inmis (`Draylar/inmis` 2.8.1, MIT).
+
+/// Canonical Marrow mod identifier (`marrow.blood` `id`).
+pub const MOD_ID: str = "inmis"
+
+/// Canonical Minecraft resource namespace (`assets/inmis`, `data/inmis`).
+pub const RES_NS: str = "inmis"
+
+/// Creative tab path (`inmis:backpack`).
+pub const TAB_BACKPACK: str = "backpack"
+
+/// Creative tab title translation key.
+pub const TAB_BACKPACK_TITLE: str = "itemGroup.inmis.backpack"
+
+/// Keybind category identifier (`key.category.inmis.keybindings`).
+pub const KEYBIND_CATEGORY: str = "inmis:keybindings"
+
+/// Keybind path (`key.inmis.open_backpack`).
+pub const KEYBIND_OPEN_PATH: str = "open_backpack"
+
+/// Full keybind registry identifier (`inmis:open_backpack`).
+pub const KEYBIND_OPEN_ID: str = "inmis:open_backpack"
+
+/// Default GLFW key code for `key.inmis.open_backpack` (`GLFW_KEY_B = 66`).
+pub const KEYBIND_OPEN_DEFAULT: u32 = marrow.KEY_B
+
+/// Non-zero `MarrowScreen` identifier for `BackpackScreen` (`"IM"` = `0x494D`).
+pub const BACKPACK_SCREEN_ID: u16 = 0x494Du16
+
+/// Non-zero local `MarrowScreen` identifier for the Inmis config screen (`"IN"` = `0x494E`).
+pub const CONFIG_SCREEN_ID: u16 = 0x494Eu16
+
+/// Client-to-server network channel name.
+pub const NET_CHAN_C2S: str = "inmis:c2s"
+
+/// Server-to-client network channel name.
+pub const NET_CHAN_S2C: str = "inmis:s2c"
+
+/// Canonical `MCP1` component key storing `INMB` v1 backpack contents.
+pub const KEY_BACKPACK_COMP: str = "inmis:backpack"
+
+/// Canonical `MCP1` component key storing the 16-byte unique backpack instance UUID.
+pub const KEY_BACKPACK_ID: str = "inmis:id"
+
+/// Item path for the Ender Pouch (`inmis:ender_pouch`).
+pub const ITEM_ENDER_POUCH: str = "ender_pouch"
+
+/// Full registry ID for the Ender Pouch.
+pub const ID_ENDER_POUCH: str = "inmis:ender_pouch"
+
+/// Vanilla shulker-box item tag identifier.
+pub const TAG_SHULKER_BOXES: str = "minecraft:shulker_boxes"
+
+/// Default open sound used when a tier omits `openSound`.
+pub const SOUND_EQUIP_LEATHER: str = "minecraft:item.armor.equip_leather"
+
+/// Plated backpack open sound.
+pub const SOUND_EQUIP_IRON: str = "minecraft:item.armor.equip_iron"
+
+/// Gilded backpack open sound.
+pub const SOUND_EQUIP_GOLD: str = "minecraft:item.armor.equip_gold"
+
+/// Bejeweled backpack open sound.
+pub const SOUND_EQUIP_DIAMOND: str = "minecraft:item.armor.equip_diamond"
+
+/// Ender Pouch open sound.
+pub const SOUND_ENDER_CHEST_OPEN: str = "minecraft:block.ender_chest.open"
+
+/// Vanilla custom statistic incremented when opening an Ender Chest.
+pub const STAT_OPEN_ENDERCHEST: str = "minecraft:open_enderchest"
+
+/// Default leather tint applied to undyed `inmis:frayed_backpack` (`0xFFA06540`).
+pub const DEFAULT_FRAYED_TINT: i32 = -6265536i32
+
+/// Number of built-in upstream backpack tiers (`baby` through `endless`).
+pub const TIER_COUNT: u64 = 8u64
+
+/// Number of vanilla player inventory slots (`0..35` main, `36..39` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u64 = 41u64
+
+/// Number of main + hotbar player inventory slots shown in `BackpackScreen` (`0..35`).
+pub const PLAYER_MAIN_SLOTS: u64 = 36u64
+
+/// Player inventory slot index for the chestplate (`EquipmentSlot.CHEST`).
+pub const SLOT_CHESTPLATE: u16 = 38u16
+
+/// Player inventory slot index for the offhand (`Inventory.SLOT_OFFHAND`).
+pub const SLOT_OFFHAND: u16 = 40u16
+
+/// First armor slot index in `Inventory` (boots = 36, leggings = 37, chest = 38, helmet = 39).
+pub const SLOT_ARMOR_FIRST: u16 = 36u16
+
+/// Last armor slot index in `Inventory` (inclusive).
+pub const SLOT_ARMOR_LAST: u16 = 39u16
+
+/// Maximum vanilla `ItemStack` count in Minecraft `26.4.1`.
+pub const VANILLA_MAX_STACK: u32 = 99u32
+
+/// Maximum configurable slots in one backpack (matches `ItemContainerContents.MAX_SIZE`).
+pub const MAX_BAG_SLOTS: u64 = 256u64
+
+/// Maximum configurable row width (columns) in one backpack.
+pub const MAX_ROW_WIDTH: u8 = 18u8
+
+/// Maximum configurable row count in one backpack.
+pub const MAX_NUM_ROWS: u8 = 14u8
+
+/// Reserved invalid `meta_id` sentinel (`0xFFFF_FFFF`).
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Number of vanilla shulker box item variants (1 undyed + 16 dyed).
+pub const SHULKER_COUNT: u64 = 17u64
+
+/// Static metadata for one built-in upstream backpack tier.
+pub struct BuiltinTier {
+    /// Zero-based tier index (`0..8`).
+    pub index: u8
+    /// Short config name (for example `"frayed"`).
+    pub name: str
+    /// Item path (for example `"frayed_backpack"`).
+    pub path: str
+    /// Full registry ID (for example `"inmis:frayed_backpack"`).
+    pub id: str
+    /// Translation key (for example `"item.inmis.frayed_backpack"`).
+    pub lang_key: str
+    /// Default English display name fallback.
+    pub fallback_name: str
+    /// Default columns per row.
+    pub row_width: u8
+    /// Default number of rows.
+    pub num_rows: u8
+    /// Whether the item entity is immune to fire and lava.
+    pub fire_immune: bool
+    /// Whether the item is dyeable.
+    pub dyeable: bool
+    /// Default open sound event ID.
+    pub open_sound: str
+}
+
+/// Returns the static `BuiltinTier` definition for `idx` (`0..8`), defaulting to `frayed` if out of range.
+pub fn builtin_tier(idx: u64) -> BuiltinTier {
+    if idx == 0u64 {
+        BuiltinTier {
+            index: 0u8, name: "baby", path: "baby_backpack", id: "inmis:baby_backpack",
+            lang_key: "item.inmis.baby_backpack", fallback_name: "Baby Backpack",
+            row_width: 3u8, num_rows: 1u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_LEATHER,
+        }
+    } else if idx == 1u64 {
+        BuiltinTier {
+            index: 1u8, name: "frayed", path: "frayed_backpack", id: "inmis:frayed_backpack",
+            lang_key: "item.inmis.frayed_backpack", fallback_name: "Frayed Backpack",
+            row_width: 9u8, num_rows: 1u8, fire_immune: false, dyeable: true,
+            open_sound: SOUND_EQUIP_LEATHER,
+        }
+    } else if idx == 2u64 {
+        BuiltinTier {
+            index: 2u8, name: "plated", path: "plated_backpack", id: "inmis:plated_backpack",
+            lang_key: "item.inmis.plated_backpack", fallback_name: "Plated Backpack",
+            row_width: 9u8, num_rows: 2u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_IRON,
+        }
+    } else if idx == 3u64 {
+        BuiltinTier {
+            index: 3u8, name: "gilded", path: "gilded_backpack", id: "inmis:gilded_backpack",
+            lang_key: "item.inmis.gilded_backpack", fallback_name: "Gilded Backpack",
+            row_width: 9u8, num_rows: 3u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_GOLD,
+        }
+    } else if idx == 4u64 {
+        BuiltinTier {
+            index: 4u8, name: "bejeweled", path: "bejeweled_backpack", id: "inmis:bejeweled_backpack",
+            lang_key: "item.inmis.bejeweled_backpack", fallback_name: "Bejeweled Backpack",
+            row_width: 9u8, num_rows: 5u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_DIAMOND,
+        }
+    } else if idx == 5u64 {
+        BuiltinTier {
+            index: 5u8, name: "blazing", path: "blazing_backpack", id: "inmis:blazing_backpack",
+            lang_key: "item.inmis.blazing_backpack", fallback_name: "Blazing Backpack",
+            row_width: 9u8, num_rows: 6u8, fire_immune: true, dyeable: false,
+            open_sound: SOUND_EQUIP_LEATHER,
+        }
+    } else if idx == 6u64 {
+        BuiltinTier {
+            index: 6u8, name: "withered", path: "withered_backpack", id: "inmis:withered_backpack",
+            lang_key: "item.inmis.withered_backpack", fallback_name: "Withered Backpack",
+            row_width: 11u8, num_rows: 6u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_LEATHER,
+        }
+    } else if idx == 7u64 {
+        BuiltinTier {
+            index: 7u8, name: "endless", path: "endless_backpack", id: "inmis:endless_backpack",
+            lang_key: "item.inmis.endless_backpack", fallback_name: "Endless Backpack",
+            row_width: 15u8, num_rows: 6u8, fire_immune: false, dyeable: false,
+            open_sound: SOUND_EQUIP_LEATHER,
+        }
+    } else {
+        builtin_tier(1u64)
+    }
+}
+
+/// Resolves a short tier name (for example `"blazing"`) to its index `0..8`.
+@budget(max_heap_allocs: 0)
+pub fn tier_index_by_name(name: str) -> Option<u8> {
+    if name == "baby" { .Some(0u8) }
+    else if name == "frayed" { .Some(1u8) }
+    else if name == "plated" { .Some(2u8) }
+    else if name == "gilded" { .Some(3u8) }
+    else if name == "bejeweled" { .Some(4u8) }
+    else if name == "blazing" { .Some(5u8) }
+    else if name == "withered" { .Some(6u8) }
+    else if name == "endless" { .Some(7u8) }
+    else { .None }
+}
+
+/// Precomputed `xxh64` hashes used on zero-allocation hot paths.
+@derive(Copy, Eq)
+pub struct CachedHashes {
+    /// `xxh64` of each of the 8 built-in `inmis:<tier>_backpack` IDs.
+    pub tiers: [u64; 8]
+    /// `xxh64("inmis:ender_pouch", 0)`.
+    pub ender_pouch: u64
+    /// `xxh64("inmis:backpack", 0)` (`MCP1` component key).
+    pub comp_backpack: u64
+    /// `xxh64("inmis:id", 0)` (`MCP1` component key).
+    pub comp_id: u64
+    /// `xxh64("minecraft:tooltip_display", 0)`.
+    pub comp_tooltip_display: u64
+    /// `xxh64("inmis:c2s", 0)`.
+    pub chan_c2s: u64
+    /// `xxh64("inmis:s2c", 0)`.
+    pub chan_s2c: u64
+    /// `xxh64("inmis:open_backpack", 0)`.
+    pub keybind_open: u64
+    /// `xxh64("minecraft:shulker_boxes", 0)`.
+    pub tag_shulker_boxes: u64
+    /// `xxh64("minecraft:block.ender_chest.open", 0)`.
+    pub sound_ender_open: u64
+    /// `xxh64("minecraft:open_enderchest", 0)`.
+    pub stat_open_enderchest: u64
+    /// `xxh64` of all 17 vanilla shulker box item IDs (fail-closed guard alongside `#minecraft:shulker_boxes`).
+    pub shulkers: [u64; 17]
+}
+
+/// Computes all `CachedHashes` once during initialization.
+@budget(max_heap_allocs: 0)
+pub fn cached_hashes_new() -> CachedHashes {
+    CachedHashes {
+        tiers: [
+            prim.id_hash_full("inmis:baby_backpack"),
+            prim.id_hash_full("inmis:frayed_backpack"),
+            prim.id_hash_full("inmis:plated_backpack"),
+            prim.id_hash_full("inmis:gilded_backpack"),
+            prim.id_hash_full("inmis:bejeweled_backpack"),
+            prim.id_hash_full("inmis:blazing_backpack"),
+            prim.id_hash_full("inmis:withered_backpack"),
+            prim.id_hash_full("inmis:endless_backpack"),
+        ]
+        ender_pouch: prim.id_hash_full(ID_ENDER_POUCH)
+        comp_backpack: prim.id_hash_full(KEY_BACKPACK_COMP)
+        comp_id: prim.id_hash_full(KEY_BACKPACK_ID)
+        comp_tooltip_display: prim.id_hash_full(component.KEY_TOOLTIP_DISPLAY)
+        chan_c2s: marrow.channel_hash(NET_CHAN_C2S)
+        chan_s2c: marrow.channel_hash(NET_CHAN_S2C)
+        keybind_open: prim.id_hash_full(KEYBIND_OPEN_ID)
+        tag_shulker_boxes: prim.id_hash_full(TAG_SHULKER_BOXES)
+        sound_ender_open: prim.id_hash_full(SOUND_ENDER_CHEST_OPEN)
+        stat_open_enderchest: prim.id_hash_full(STAT_OPEN_ENDERCHEST)
+        shulkers: [
+            prim.id_hash_full("minecraft:shulker_box"),
+            prim.id_hash_full("minecraft:white_shulker_box"),
+            prim.id_hash_full("minecraft:orange_shulker_box"),
+            prim.id_hash_full("minecraft:magenta_shulker_box"),
+            prim.id_hash_full("minecraft:light_blue_shulker_box"),
+            prim.id_hash_full("minecraft:yellow_shulker_box"),
+            prim.id_hash_full("minecraft:lime_shulker_box"),
+            prim.id_hash_full("minecraft:pink_shulker_box"),
+            prim.id_hash_full("minecraft:gray_shulker_box"),
+            prim.id_hash_full("minecraft:light_gray_shulker_box"),
+            prim.id_hash_full("minecraft:cyan_shulker_box"),
+            prim.id_hash_full("minecraft:purple_shulker_box"),
+            prim.id_hash_full("minecraft:blue_shulker_box"),
+            prim.id_hash_full("minecraft:brown_shulker_box"),
+            prim.id_hash_full("minecraft:green_shulker_box"),
+            prim.id_hash_full("minecraft:red_shulker_box"),
+            prim.id_hash_full("minecraft:black_shulker_box"),
+        ]
+    }
+}
+
+/// Returns the built-in tier index (`0..8`) when `item_hash` is an Inmis backpack.
+@budget(max_heap_allocs: 0)
+pub fn tier_index_for_hash(h: CachedHashes, item_hash: u64) -> Option<u8> {
+    if item_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        if h.tiers[i] == item_hash {
+            return .Some(i.to_u8())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `item_hash` is one of the 8 Inmis backpack items.
+@budget(max_heap_allocs: 0)
+pub fn is_backpack_hash(h: CachedHashes, item_hash: u64) -> bool {
+    tier_index_for_hash(h, item_hash).is_some()
+}
+
+/// Returns `true` when `item_hash` matches one of the 17 vanilla shulker box items.
+@budget(max_heap_allocs: 0)
+pub fn is_vanilla_shulker_hash(h: CachedHashes, item_hash: u64) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < SHULKER_COUNT {
+        if h.shulkers[i] == item_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn make_item_def(armor_slot: u8, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: armor_slot
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: flags
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+/// Registers the `inmis:backpack` creative tab, all 8 backpack tiers, `inmis:ender_pouch`,
+/// and the `inmis:open_backpack` keybind (default `B`) into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_creative_tab_with_icon(
+        RES_NS,
+        TAB_BACKPACK,
+        TAB_BACKPACK_TITLE,
+        content.CreativeTabDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            title_off: 0u32
+            title_len: 0u32
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE
+            sort_order: 0u16
+            flags: 0u16
+        },
+        RES_NS,
+        "frayed_backpack",
+    )
+
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        let t: BuiltinTier = builtin_tier(i)
+        let flags: u32 = content.ITEM_NO_CONTAINER_NEST
+            | content.ITEM_CONSUME_USE_CLIENT
+            | (if t.fire_immune { content.ITEM_FIREPROOF } else { 0u32 })
+        pack.add_item_in_tab(
+            RES_NS,
+            t.path,
+            make_item_def(content.ARMOR_CHEST, flags),
+            RES_NS,
+            TAB_BACKPACK,
+        )
+        let ex: content.ItemExtras = content.item_extras_empty()
+        ex.flags = content.MITX_FLAG_NO_CONTAINER_NEST | content.MITX_FLAG_EQUIP_UNSWAPPABLE
+        ex.equip_sound = t.open_sound.clone()
+        // Keep `equip_asset` empty so vanilla `HumanoidArmorLayer` does not render a broken armor shell.
+        let _ok: bool = pack.set_item_extras(RES_NS, t.path, ex)
+        i += 1u64
+    }
+
+    pack.add_item_in_tab(
+        RES_NS,
+        ITEM_ENDER_POUCH,
+        make_item_def(content.ARMOR_NONE, content.ITEM_CONSUME_USE_CLIENT),
+        RES_NS,
+        TAB_BACKPACK,
+    )
+
+    pack.add_keybind(
+        RES_NS,
+        KEYBIND_OPEN_PATH,
+        KEYBIND_CATEGORY,
+        content.KeybindDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            category_off: 0u32
+            category_len: 0u32
+            default_key: KEYBIND_OPEN_DEFAULT.to_u16()
+            mod_mask: 0u16
+            context: content.KEYCTX_INGAME
+        },
+    )
+}

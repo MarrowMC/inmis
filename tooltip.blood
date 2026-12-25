@@ -1,0 +1,229 @@
+namespace inmis
+
+// Client-side localization helper and `HOOK_ITEM_TOOLTIP` backpack preview
+// (slot-count summary, up to 5 shulker-style item lines + "and N more...",
+// and a crisp inline `TooltipCmdBuilder` item-icon grid while holding Shift).
+
+/// Maximum text item lines listed before collapsing into `"and N more..."` (matches vanilla shulker box).
+pub const TOOLTIP_MAX_ITEM_LINES: u64 = 5u64
+
+/// Maximum preview columns in the inline Shift tooltip icon grid.
+pub const TOOLTIP_GRID_MAX_COLS: i32 = 9i32
+
+/// Maximum preview rows in the inline Shift tooltip icon grid (up to 54 icons; keeps tooltip on-screen).
+pub const TOOLTIP_GRID_MAX_ROWS: i32 = 6i32
+
+priv const TT_GRAY: u32 = 0xAAAA_AAFFu32
+priv const TT_DARK_GRAY: u32 = 0x7777_77FFu32
+priv const TT_WHITE: u32 = 0xFFFF_FFFFu32
+priv const TT_SLOT_BG: u32 = 0x8B8B_8BFFu32
+priv const TT_SLOT_DARK: u32 = 0x3737_37FFu32
+priv const TT_SLOT_LIGHT: u32 = 0xFFFF_FFFFu32
+priv const TT_PANEL_BG: u32 = 0xC6C6_C6FFu32
+priv const TT_PANEL_OUTLINE: u32 = 0x1010_14FFu32
+
+/// Looks up `key` in the active Minecraft/mod locale via `Assets.localize`, returning `fallback` if absent.
+pub fn i18n_get(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(prim.id_hash_full(key), mut buf)
+    if n == 0u32 {
+        return fallback.clone()
+    }
+    let take: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+    let .Ok { value } = (try std.text.from_utf8_slice(buf[0u64..take])) else {
+        return fallback.clone()
+    }
+    if value.is_empty() || value == key {
+        return fallback.clone()
+    }
+    value
+}
+
+/// Replaces the first occurrence of `"%s"` in `tmpl` with `arg`.
+pub fn fmt_one(tmpl: str, arg: str) -> str {
+    let idx: u64 = tmpl.find("%s") ?? tmpl.len()
+    if idx >= tmpl.len() {
+        return tmpl.clone()
+    }
+    let out: str = tmpl[0u64..idx].clone()
+    out.push(arg)
+    out.push(tmpl[(idx + 2u64)..tmpl.len()])
+    out
+}
+
+/// Replaces the first two occurrences of `"%s"` in `tmpl` with `a` and `b`.
+pub fn fmt_two(tmpl: str, a: str, b: str) -> str {
+    let step1: str = fmt_one(tmpl, a)
+    fmt_one(step1, b)
+}
+
+/// Resolves a client-side display name for `(item_hash, meta_id)`.
+pub fn resolve_item_display_name(item_hash: u64, meta_id: u32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut buf)
+    if n > 0u32 && n.to_u64() <= 128u64 {
+        if (try std.text.from_utf8_slice(buf[0u64..n.to_u64()])) is .Ok { value } {
+            if !value.is_empty() {
+                return value
+            }
+        }
+    }
+    "Item".clone()
+}
+
+/// Interns a child item's `MCP1` on the client for icon/tooltip display (returns `0` when plain/invalid).
+pub fn intern_child_meta_client(mcp1: [u8]) -> u32 needs { marrow.Ui } {
+    if mcp1.len() == 0u64 || mcp1.len() > marrow.CLIENT_COMPONENT_INTERN_MAX_BYTES {
+        return 0u32
+    }
+    let mid: u32 = marrow.Ui.component_intern_client(mcp1)
+    if mid == META_ID_INVALID { 0u32 } else { mid }
+}
+
+/// Builds plain `§`-formatted summary lines for a backpack (reused by both `HOOK_ITEM_TOOLTIP`
+/// and `BackpackScreen`'s `mc_item_tooltip_sdk` when hovering a backpack in the player inventory).
+pub fn build_backpack_summary_lines(
+    data: Option<BagData>,
+    capacity: u16,
+    fire_immune: bool,
+    is_locked: bool,
+    include_items: bool,
+) -> Vec<str> needs { marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    let lines: Vec<str> = Vec.new<str>()
+    if is_locked {
+        let lk: str = i18n_get("tooltip.inmis.locked", "Currently open (locked)")
+        lines.push("§e$lk")
+    }
+    if fire_immune {
+        let fp: str = i18n_get("tooltip.inmis.fireproof", "Fireproof")
+        lines.push("§6$fp")
+    }
+    let cap_s: str = "$capacity"
+    let .Some(bd) = data else {
+        let tmpl: str = i18n_get("tooltip.inmis.empty", "Empty (%s slots)")
+        let txt: str = fmt_one(tmpl, cap_s)
+        lines.push("§8$txt")
+        return lines
+    }
+    let used: u64 = bd.entries.len()
+    if used == 0u64 {
+        let tmpl: str = i18n_get("tooltip.inmis.empty", "Empty (%s slots)")
+        let txt: str = fmt_one(tmpl, cap_s)
+        lines.push("§8$txt")
+        return lines
+    }
+    let used_s: str = "$used"
+    let tmpl: str = i18n_get("tooltip.inmis.slots_used", "%s/%s slots used")
+    let hdr: str = fmt_two(tmpl, used_s, cap_s)
+    lines.push("§7$hdr")
+    if include_items {
+        let shown: u64 = if used < TOOLTIP_MAX_ITEM_LINES { used } else { TOOLTIP_MAX_ITEM_LINES }
+        let i: u64 = 0u64
+        while i < shown {
+            let e_ih: u64 = bd.entries[i].item_hash
+            let e_cnt: u32 = bd.entries[i].count
+            let mid: u32 = intern_child_meta_client(bd.entries[i].mcp1.view_of())
+            let nm: str = resolve_item_display_name(e_ih, mid)
+            lines.push("§f$nm §7x$e_cnt")
+            i += 1u64
+        }
+        if used > shown {
+            let rem: u64 = used - shown
+            let rem_s: str = "$rem"
+            let mt: str = i18n_get("tooltip.inmis.more", "and %s more...")
+            let more: str = fmt_one(mt, rem_s)
+            lines.push("§7§o$more")
+        }
+    }
+    lines
+}
+
+/// Emits a crisp pixel-art inline slot-grid preview component for `bd` inside `HOOK_ITEM_TOOLTIP`.
+pub fn emit_backpack_tooltip_grid(bd: BagData, row_width: u8) needs { marrow.Ui } {
+    let n: u64 = bd.entries.len()
+    if n == 0u64 {
+        return
+    }
+    let max_items: u64 = (TOOLTIP_GRID_MAX_COLS * TOOLTIP_GRID_MAX_ROWS).to_u64()
+    let show: u64 = if n < max_items { n } else { max_items }
+    let rw: i32 = if row_width < 1u8 { 9i32 } else if row_width.to_i32() > TOOLTIP_GRID_MAX_COLS { TOOLTIP_GRID_MAX_COLS } else { row_width.to_i32() }
+    let cols: i32 = if show.to_i32() < rw { show.to_i32() } else { rw }
+    let rows: i32 = (show.to_i32() + cols - 1i32) / cols
+    let pad: i32 = 2i32
+    let w: i32 = pad * 2i32 + cols * 18i32
+    let h: i32 = pad * 2i32 + rows * 18i32
+
+    let cb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+    // Crisp 1px dark outline + classic #C6C6C6 stone frame.
+    let _ = marrow.tooltip_cmd_fill(mut cb, 0i32, 0i32, w.to_u16(), h.to_u16(), TT_PANEL_OUTLINE)
+    let _ = marrow.tooltip_cmd_fill(mut cb, 1i32, 1i32, (w - 2i32).to_u16(), (h - 2i32).to_u16(), TT_PANEL_BG)
+
+    let i: u64 = 0u64
+    while i < show {
+        let col: i32 = i.to_i32() % cols
+        let row: i32 = i.to_i32() / cols
+        let sx: i32 = pad + col * 18i32
+        let sy: i32 = pad + row * 18i32
+        // Classic 18x18 recessed Minecraft slot bevel.
+        let _ = marrow.tooltip_cmd_fill(mut cb, sx, sy, 18u16, 18u16, TT_SLOT_LIGHT)
+        let _ = marrow.tooltip_cmd_fill(mut cb, sx, sy, 17u16, 17u16, TT_SLOT_DARK)
+        let _ = marrow.tooltip_cmd_fill(mut cb, sx + 1i32, sy + 1i32, 16u16, 16u16, TT_SLOT_BG)
+        let mid: u32 = intern_child_meta_client(bd.entries[i].mcp1.view_of())
+        let _ = marrow.tooltip_cmd_item(mut cb, sx + 1i32, sy + 1i32, bd.entries[i].item_hash, mid, bd.entries[i].count)
+        i += 1u64
+    }
+    let _tag: u32 = marrow.Ui.tooltip_add_component(w.to_u16(), (h + 2i32).to_u16(), cb.buf.view_of())
+}
+
+/// Emits `HOOK_ITEM_TOOLTIP` lines (and optional Shift icon grid) for an Inmis backpack or Ender Pouch.
+pub fn render_inmis_item_tooltip(
+    cfg: Config,
+    hashes: CachedHashes,
+    ctx: marrow.TooltipContext,
+    inmb_bytes: Option<Vec<u8>>,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    if ctx.item_hash == hashes.ender_pouch {
+        let txt: str = i18n_get("tooltip.inmis.ender_pouch", "Opens your Ender Chest")
+        let _ = marrow.Ui.tooltip_add_line(txt, TT_GRAY, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+        return
+    }
+    let .Some(tidx) = tier_index_for_hash(hashes, ctx.item_hash) else {
+        return
+    }
+    let bt: BuiltinTier = builtin_tier(tidx.to_u64())
+    let (rw, rh): (u8, u8) = config_tier_dims(cfg, tidx)
+    let cap: u16 = rw.to_u16() * rh.to_u16()
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+
+    let parsed: Option<BagData> = match inmb_bytes {
+        .Some(raw) => decode_bag_data(raw.view_of()),
+        .None => .None,
+    }
+    let has_items: bool = match parsed {
+        .Some(bd) => bd.entries.len() > 0u64,
+        .None => false,
+    }
+    let lines: Vec<str> = build_backpack_summary_lines(parsed, cap, bt.fire_immune, false, !shift)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let _ = marrow.Ui.tooltip_add_line(lines[i], TT_WHITE, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+        i += 1u64
+    }
+    if has_items {
+        if shift {
+            if parsed is .Some(bd) {
+                emit_backpack_tooltip_grid(bd, rw)
+                let max_items: u64 = (TOOLTIP_GRID_MAX_COLS * TOOLTIP_GRID_MAX_ROWS).to_u64()
+                if bd.entries.len() > max_items {
+                    let rem: u64 = bd.entries.len() - max_items
+                    let mt: str = i18n_get("tooltip.inmis.more", "and %s more...")
+                    let more: str = fmt_one(mt, "$rem")
+                    let _ = marrow.Ui.tooltip_add_line(more, TT_GRAY, marrow.TOOLTIP_STYLE_ITALIC | marrow.TOOLTIP_STYLE_AFTER_TITLE)
+                }
+            }
+        } else {
+            let hint: str = i18n_get("tooltip.inmis.hold_shift", "Hold Shift for preview")
+            let _ = marrow.Ui.tooltip_add_line(hint, TT_DARK_GRAY, marrow.TOOLTIP_STYLE_AFTER_TITLE)
+        }
+    }
+}

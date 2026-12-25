@@ -1,0 +1,595 @@
+namespace inmis
+
+// Lossless, canonical `INMB` v1 binary codec stored inside the backpack item's
+// `inmis:backpack` `MCP1` component (wrapped by `Mc264StackSerializer` inside
+// `minecraft:custom_data["marrow:mcp1"]`), plus 16-byte `inmis:id` UUIDs and
+// sibling-preserving `MCP1` overlay/wipe/upgrade builders.
+//
+// `INMB` v1 layout (little-endian):
+//   0..4   magic        u32  0x424D_4E49 ("INMB")
+//   4..6   version      u16  1
+//   6..8   flags        u16  0 (reserved, must be 0)
+//   8..16  uuid_hi      u64  (uuid != 0:0)
+//   16..24 uuid_lo      u64
+//   24..26 entry_count  u16  0..=256 (sorted strictly ascending by `slot`)
+//   26..   entries:
+//            slot       u16  0..256
+//            item_hash  u64  != 0
+//            count      u32  1..=99
+//            mcp1_len   u32  0 (plain) or canonical non-empty `MCP1` length
+//            mcp1       [u8; mcp1_len]
+
+/// `INMB` v1 magic (`"INMB"` little-endian).
+pub const INMB_MAGIC: u32 = 0x424D_4E49u32
+
+/// `INMB` format version.
+pub const INMB_VERSION: u16 = 1u16
+
+/// Fixed `INMB` v1 header byte length (`26` bytes).
+pub const INMB_HEADER_BYTES: u64 = 26u64
+
+/// Fixed per-entry header byte length in `INMB` v1 (`18` bytes).
+pub const INMB_ENTRY_HDR_BYTES: u64 = 18u64
+
+/// Fixed byte length of the `inmis:id` `MCP1` payload (`16` bytes).
+pub const BAG_UUID_BYTES: u64 = 16u64
+
+/// Maximum encoded `INMB` v1 payload size (`112_000` bytes).
+/// Leaves headroom for sibling components and the `marrow:mcp1` wrapper below
+/// `ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES` (~130 KiB), preventing
+/// oversized-packet "book-ban" kicks.
+pub const MAX_BAG_BLOB_BYTES: u64 = 112_000u64
+
+/// `BagStack.flags` bit 0: item renders an enchantment glint.
+pub const BAG_STACK_FLAG_GLINT: u16 = 1u16 << 0u16
+/// `BagStack.flags` bit 1: item belongs to `#minecraft:shulker_boxes`.
+pub const BAG_STACK_FLAG_SHULKER: u16 = 1u16 << 1u16
+/// `BagStack.flags` bit 2: item has a custom name.
+pub const BAG_STACK_FLAG_CUSTOM_NAME: u16 = 1u16 << 2u16
+/// Bitmask of all defined `BAG_STACK_FLAG_*` bits.
+pub const BAG_STACK_FLAG_MASK: u16 = 0x0007u16
+
+/// Unique 128-bit instance identifier assigned to each opened backpack.
+@derive(Copy, Eq)
+pub struct BagUuid {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the zero (unassigned) `BagUuid`.
+@budget(max_heap_allocs: 0)
+pub fn bag_uuid_zero() -> BagUuid {
+    BagUuid { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is the zero (unassigned) UUID.
+@budget(max_heap_allocs: 0)
+pub fn bag_uuid_is_zero(u: BagUuid) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// SplitMix64 mixing step (wrapping arithmetic).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Generates a fresh, non-zero RFC-4122-v4-shaped `BagUuid` from `rng_state` and extra entropy.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn next_bag_uuid(mut rng_state: u64, entropy_a: u64, entropy_b: u64) -> BagUuid {
+    rng_state = rng_state ^ (entropy_a * 0xD6E8_FEB8_6659_FD93u64) ^ (entropy_b + 0xA5A5_5A5A_1234_5678u64)
+    let raw_hi: u64 = splitmix64(mut rng_state)
+    let raw_lo: u64 = splitmix64(mut rng_state)
+    // Stamp version 4 and RFC 4122 variant bits; guarantees non-zero.
+    let hi: u64 = (raw_hi & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo: u64 = (raw_lo & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    BagUuid { hi: hi, lo: lo }
+}
+
+/// Encodes `u` into a 16-byte little-endian array for `inmis:id`.
+@budget(max_heap_allocs: 0)
+pub fn encode_bag_uuid(u: BagUuid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut out, 0u64, u.hi)
+    wire.put_u64_le(mut out, 8u64, u.lo)
+    out
+}
+
+/// Decodes a 16-byte `inmis:id` payload without allocating. Rejects zero UUIDs.
+@budget(max_heap_allocs: 0)
+pub fn decode_bag_uuid_fast(raw: [u8]) -> Option<BagUuid> {
+    if raw.len() != BAG_UUID_BYTES {
+        return .None
+    }
+    let hi: u64 = wire.get_u64_le(raw, 0u64)
+    let lo: u64 = wire.get_u64_le(raw, 8u64)
+    if hi == 0u64 && lo == 0u64 {
+        return .None
+    }
+    .Some(BagUuid { hi: hi, lo: lo })
+}
+
+/// Reads only the `BagUuid` from an `INMB` v1 header without allocating.
+@budget(max_heap_allocs: 0)
+pub fn peek_inmb_uuid(raw: [u8]) -> Option<BagUuid> {
+    if raw.len() < INMB_HEADER_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != INMB_MAGIC
+        || wire.get_u16_le(raw, 4u64) != INMB_VERSION
+        || wire.get_u16_le(raw, 6u64) != 0u16
+    {
+        return .None
+    }
+    let hi: u64 = wire.get_u64_le(raw, 8u64)
+    let lo: u64 = wire.get_u64_le(raw, 16u64)
+    if hi == 0u64 && lo == 0u64 {
+        return .None
+    }
+    .Some(BagUuid { hi: hi, lo: lo })
+}
+
+/// Server-authoritative item stack carrying its own lossless canonical `MCP1` bytes
+/// so transient JVM `meta_id` eviction or world reloads can never strip components.
+pub struct BagStack {
+    /// Full 64-bit `xxh64("ns:path", 0)` item ID hash (`0` when empty).
+    pub item_hash: u64
+    /// Stack count (`0` when empty, `1..=99` when occupied).
+    pub count: u32
+    /// Effective maximum stack size (`1..=99`).
+    pub max_stack: u16
+    /// Bitmask of `BAG_STACK_FLAG_*`.
+    pub flags: u16
+    /// Current durability damage (`0` when undamaged).
+    pub damage: u32
+    /// Maximum durability (`0` when unbreakable/non-damageable).
+    pub max_damage: u32
+    /// Most recent host `meta_id` (`0` when plain, `META_ID_INVALID` when unreadable).
+    pub meta_id: u32
+    /// Canonical non-empty `MCP1` bytes (empty `Vec` for a plain default stack).
+    pub mcp1: Vec<u8>
+}
+
+/// Returns an empty `BagStack`.
+pub fn bag_stack_empty() -> BagStack {
+    BagStack {
+        item_hash: 0u64
+        count: 0u32
+        max_stack: 64u16
+        flags: 0u16
+        damage: 0u32
+        max_damage: 0u32
+        meta_id: 0u32
+        mcp1: Vec.new<u8>()
+    }
+}
+
+/// Constructs a plain (no-component) `BagStack`.
+pub fn bag_stack_plain(item_hash: u64, count: u32, max_stack: u16) -> BagStack {
+    if item_hash == 0u64 || count == 0u32 {
+        return bag_stack_empty()
+    }
+    let ms: u16 = if max_stack == 0u16 { 1u16 } else if max_stack > 99u16 { 99u16 } else { max_stack }
+    BagStack {
+        item_hash: item_hash
+        count: count
+        max_stack: ms
+        flags: 0u16
+        damage: 0u32
+        max_damage: 0u32
+        meta_id: 0u32
+        mcp1: Vec.new<u8>()
+    }
+}
+
+/// Deep-clones a `BagStack`.
+pub fn bag_stack_clone(s: BagStack) -> BagStack {
+    let m: Vec<u8> = Vec.with_capacity<u8>(s.mcp1.len())
+    let i: u64 = 0u64
+    while i < s.mcp1.len() {
+        m.push(s.mcp1[i])
+        i += 1u64
+    }
+    BagStack {
+        item_hash: s.item_hash
+        count: s.count
+        max_stack: s.max_stack
+        flags: s.flags
+        damage: s.damage
+        max_damage: s.max_damage
+        meta_id: s.meta_id
+        mcp1: move m
+    }
+}
+
+/// Clones `s` with a new `count` (returns empty when `count == 0`).
+pub fn bag_stack_with_count(s: BagStack, count: u32) -> BagStack {
+    if count == 0u32 || s.item_hash == 0u64 {
+        return bag_stack_empty()
+    }
+    let out: BagStack = bag_stack_clone(s)
+    out.count = count
+    out
+}
+
+/// Deep-clones a slice of `BagStack`s.
+pub fn bag_stacks_clone(xs: [BagStack]) -> Vec<BagStack> {
+    let out: Vec<BagStack> = Vec.with_capacity<BagStack>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(bag_stack_clone(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Creates a `Vec<BagStack>` of `n` empty slots.
+pub fn bag_stacks_empty(n: u64) -> Vec<BagStack> {
+    let out: Vec<BagStack> = Vec.with_capacity<BagStack>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(bag_stack_empty())
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn bag_stack_is_empty(s: BagStack) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Returns `true` when `s` is a valid non-empty stack (or empty) without `META_ID_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn bag_stack_is_valid(s: BagStack) -> bool {
+    if s.item_hash == 0u64 && s.count == 0u32 {
+        return true
+    }
+    s.item_hash != 0u64
+        && s.count >= 1u32
+        && s.count <= VANILLA_MAX_STACK
+        && s.max_stack >= 1u16
+        && s.max_stack <= 99u16
+        && s.meta_id != META_ID_INVALID
+}
+
+/// Zero-allocation byte-slice equality.
+@budget(max_heap_allocs: 0)
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `a` and `b` represent the same item type and identical canonical components.
+@budget(max_heap_allocs: 0)
+pub fn bag_stack_same_item(a: BagStack, b: BagStack) -> bool {
+    if bag_stack_is_empty(a) || bag_stack_is_empty(b) {
+        return false
+    }
+    if a.item_hash != b.item_hash || a.meta_id == META_ID_INVALID || b.meta_id == META_ID_INVALID {
+        return false
+    }
+    if a.mcp1.len() == 0u64 && b.mcp1.len() == 0u64 {
+        return a.meta_id == b.meta_id
+    }
+    bytes_eq(a.mcp1.view_of(), b.mcp1.view_of())
+}
+
+/// Returns `true` when `a` and `b` match in item, components, and count.
+@budget(max_heap_allocs: 0)
+pub fn bag_stack_eq(a: BagStack, b: BagStack) -> bool {
+    let ae: bool = bag_stack_is_empty(a)
+    let be: bool = bag_stack_is_empty(b)
+    if ae && be {
+        return true
+    }
+    if ae || be {
+        return false
+    }
+    a.count == b.count && bag_stack_same_item(a, b)
+}
+
+/// Converts `(item_hash, count, meta_id)` into a `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn make_stack_handle(item_hash: u64, count: u32, meta_id: u32) -> marrow.StackHandle {
+    if item_hash == 0u64 || count == 0u32 {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(item_hash)
+        amount: count.to_i64()
+        aux_val: meta_id.to_u64()
+    }
+}
+
+/// One sparse non-empty slot decoded from `INMB` v1.
+pub struct BagSlotEntry {
+    /// Zero-based slot index (`0..256`).
+    pub slot: u16
+    /// Full 64-bit `xxh64` item ID hash.
+    pub item_hash: u64
+    /// Stack count (`1..=99`).
+    pub count: u32
+    /// Canonical non-empty `MCP1` bytes (empty when plain).
+    pub mcp1: Vec<u8>
+}
+
+/// Decoded `INMB` v1 backpack payload.
+pub struct BagData {
+    /// Unique non-zero backpack instance UUID.
+    pub uuid: BagUuid
+    /// Non-empty entries sorted strictly ascending by `slot`.
+    pub entries: Vec<BagSlotEntry>
+}
+
+/// Returns `true` when `raw` is a structurally valid canonical `MCP1` patch (non-empty when `require_non_empty`).
+pub fn is_valid_child_mcp1(raw: [u8]) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    if raw.len() > MAX_BAG_BLOB_BYTES {
+        return false
+    }
+    if component.is_empty_canonical_patch(raw) {
+        return false
+    }
+    component.decode_patch(raw).is_some()
+}
+
+/// Computes the exact encoded `INMB` v1 byte length for `slots`, or `.None` if invalid/oversized.
+@budget(max_heap_allocs: 0)
+pub fn encoded_bag_size(slots: [BagStack]) -> Option<u64> {
+    if slots.len() > MAX_BAG_SLOTS {
+        return .None
+    }
+    let total: u64 = INMB_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if !bag_stack_is_empty(slots[i]) {
+            if !bag_stack_is_valid(slots[i]) {
+                return .None
+            }
+            let ml: u64 = slots[i].mcp1.len()
+            let need: u64 = INMB_ENTRY_HDR_BYTES + ml
+            if ml > MAX_BAG_BLOB_BYTES || total > MAX_BAG_BLOB_BYTES - need {
+                return .None
+            }
+            total += need
+        }
+        i += 1u64
+    }
+    .Some(total)
+}
+
+/// Encodes `uuid` and dense `slots` (`len <= 256`) into canonical `INMB` v1 bytes.
+/// Returns `.None` if `uuid` is zero, any stack is invalid, or the result exceeds `MAX_BAG_BLOB_BYTES`.
+pub fn encode_bag_data(uuid: BagUuid, slots: [BagStack]) -> Option<Vec<u8>> {
+    if bag_uuid_is_zero(uuid) || slots.len() > MAX_BAG_SLOTS {
+        return .None
+    }
+    let .Some(total) = encoded_bag_size(slots) else { return .None }
+    let count: u16 = 0u16
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if !bag_stack_is_empty(slots[i]) {
+            if slots[i].mcp1.len() > 0u64 && !component.is_empty_canonical_patch(slots[i].mcp1.view_of()) {
+                if !is_valid_child_mcp1(slots[i].mcp1.view_of()) {
+                    return .None
+                }
+            }
+            count += 1u16
+        }
+        i += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(INMB_MAGIC)
+    b.push_u16_le(INMB_VERSION)
+    b.push_u16_le(0u16)
+    b.push_u64_le(uuid.hi)
+    b.push_u64_le(uuid.lo)
+    b.push_u16_le(count)
+    let j: u64 = 0u64
+    while j < slots.len() {
+        if !bag_stack_is_empty(slots[j]) {
+            let has_meta: bool = slots[j].mcp1.len() > 0u64
+                && !component.is_empty_canonical_patch(slots[j].mcp1.view_of())
+            let ml: u32 = if has_meta { slots[j].mcp1.len().to_u32() } else { 0u32 }
+            b.push_u16_le(j.to_u16())
+            b.push_u64_le(slots[j].item_hash)
+            b.push_u32_le(slots[j].count)
+            b.push_u32_le(ml)
+            if has_meta {
+                b.push_bytes(slots[j].mcp1.view_of())
+            }
+        }
+        j += 1u64
+    }
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    if out.len() > MAX_BAG_BLOB_BYTES {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Decodes and strictly validates an `INMB` v1 payload. Fails closed (`.None`) on
+/// bad magic/version/flags, zero UUID, truncation, trailing bytes, unsorted or
+/// duplicate slots, out-of-range counts, or non-canonical child `MCP1` bytes.
+pub fn decode_bag_data(raw: [u8]) -> Option<BagData> {
+    if raw.len() < INMB_HEADER_BYTES || raw.len() > MAX_BAG_BLOB_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != INMB_MAGIC
+        || wire.get_u16_le(raw, 4u64) != INMB_VERSION
+        || wire.get_u16_le(raw, 6u64) != 0u16
+    {
+        return .None
+    }
+    let hi: u64 = wire.get_u64_le(raw, 8u64)
+    let lo: u64 = wire.get_u64_le(raw, 16u64)
+    if hi == 0u64 && lo == 0u64 {
+        return .None
+    }
+    let entry_count: u64 = wire.get_u16_le(raw, 24u64).to_u64()
+    if entry_count > MAX_BAG_SLOTS {
+        return .None
+    }
+    let rem_after_hdr: u64 = raw.len() - INMB_HEADER_BYTES
+    if entry_count > rem_after_hdr / INMB_ENTRY_HDR_BYTES {
+        return .None
+    }
+    let entries: Vec<BagSlotEntry> = Vec.with_capacity<BagSlotEntry>(entry_count)
+    let pos: u64 = INMB_HEADER_BYTES
+    let prev_slot: i32 = -1i32
+    let i: u64 = 0u64
+    while i < entry_count {
+        if raw.len() - pos < INMB_ENTRY_HDR_BYTES {
+            return .None
+        }
+        let slot: u16 = wire.get_u16_le(raw, pos)
+        let item_hash: u64 = wire.get_u64_le(raw, pos + 2u64)
+        let count: u32 = wire.get_u32_le(raw, pos + 10u64)
+        let ml: u64 = wire.get_u32_le(raw, pos + 14u64).to_u64()
+        pos += INMB_ENTRY_HDR_BYTES
+        if slot.to_u64() >= MAX_BAG_SLOTS || slot.to_i32() <= prev_slot {
+            return .None
+        }
+        if item_hash == 0u64 || count == 0u32 || count > VANILLA_MAX_STACK {
+            return .None
+        }
+        if ml > raw.len() - pos {
+            return .None
+        }
+        let m: Vec<u8> = Vec.with_capacity<u8>(ml)
+        if ml > 0u64 {
+            let slice: [u8] = raw[pos..(pos + ml)]
+            if !is_valid_child_mcp1(slice) {
+                return .None
+            }
+            let k: u64 = 0u64
+            while k < ml {
+                m.push(slice[k])
+                k += 1u64
+            }
+            pos += ml
+        }
+        prev_slot = slot.to_i32()
+        entries.push(BagSlotEntry {
+            slot: slot
+            item_hash: item_hash
+            count: count
+            mcp1: move m
+        })
+        i += 1u64
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(BagData { uuid: BagUuid { hi: hi, lo: lo }, entries: move entries })
+}
+
+/// Returns the highest occupied slot index + 1 in `data`, or `0` if empty.
+@budget(max_heap_allocs: 0)
+pub fn bag_data_min_len(data: BagData) -> u64 {
+    if data.entries.len() == 0u64 {
+        return 0u64
+    }
+    data.entries[data.entries.len() - 1u64].slot.to_u64() + 1u64
+}
+
+/// Computes the effective `(num_rows, total_slots)` so a backpack whose tier was
+/// shrunk in config never hides or voids previously stored items in higher slots.
+@budget(max_heap_allocs: 0)
+pub fn effective_bag_rows(row_width: u8, cfg_rows: u8, min_occupied_len: u64) -> (u8, u64) {
+    let w: u64 = if row_width == 0u8 { 9u64 } else { row_width.to_u64() }
+    let r: u64 = if cfg_rows == 0u8 { 1u64 } else { cfg_rows.to_u64() }
+    if min_occupied_len > w * r {
+        let need_rows: u64 = (min_occupied_len + w - 1u64) / w
+        let max_rows: u64 = MAX_BAG_SLOTS / w
+        r = if need_rows > max_rows { max_rows } else { need_rows }
+    }
+    let total: u64 = if min_occupied_len > w * r {
+        if min_occupied_len > MAX_BAG_SLOTS { MAX_BAG_SLOTS } else { min_occupied_len }
+    } else {
+        w * r
+    }
+    (r.to_u8(), total)
+}
+
+/// Builds a canonical `MCP1` overlay patch setting `inmis:id` and `inmis:backpack`
+/// (suitable for `WorldWrite.component_merge(base_meta_id, overlay)`).
+/// Preserves all sibling components (`custom_name`, `dyed_color`, `enchantments`, `lore`, etc.).
+pub fn encode_bag_overlay_mcp1(uuid: BagUuid, slots: [BagStack]) -> Option<Vec<u8>> {
+    let .Some(inmb) = encode_bag_data(uuid, slots) else { return .None }
+    let id_bytes: [u8; 16] = encode_bag_uuid(uuid)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    p.set_key(KEY_BACKPACK_ID, id_bytes)
+    p.set_key(KEY_BACKPACK_COMP, inmb.view_of())
+    component.encode_patch_checked(p)
+}
+
+/// Builds a canonical `MCP1` patch equal to `base_mcp1` with `inmis:backpack` and `inmis:id`
+/// stripped (used when wiping a backpack on death spill, preserving `custom_name`,
+/// `dyed_color`, `enchantments`, and all other sibling components).
+pub fn build_wiped_bag_mcp1(base_mcp1: [u8]) -> Option<Vec<u8>> {
+    if base_mcp1.len() == 0u64 || component.is_empty_canonical_patch(base_mcp1) {
+        let empty: [u8; 12] = marrow.empty_mcp1_patch()
+        let out: Vec<u8> = Vec.with_capacity<u8>(12u64)
+        let i: u64 = 0u64
+        while i < 12u64 {
+            out.push(empty[i])
+            i += 1u64
+        }
+        return .Some(move out)
+    }
+    let .Some(p) = component.decode_patch(base_mcp1) else { return .None }
+    let _c1: bool = p.clear_key(KEY_BACKPACK_COMP)
+    let _c2: bool = p.clear_key(KEY_BACKPACK_ID)
+    component.encode_patch_checked(p)
+}
+
+/// Pure upgrade-crafting component assembler (ready for `HOOK_CRAFT_MATCH`, `GAP-INMIS-02`).
+/// Copies all sibling components (`custom_name`, `dyed_color`, `enchantments`, `lore`, etc.)
+/// plus `inmis:id` and `inmis:backpack` from the source backpack into the upgraded backpack.
+/// Fails closed (`.None`) if `src_mcp1` is corrupt or any occupied slot is `>= dst_capacity`
+/// (so a custom-shrunk target tier can never silently void items).
+pub fn assemble_upgrade_bag_mcp1(src_mcp1: [u8], dst_capacity: u16) -> Option<Vec<u8>> {
+    if dst_capacity == 0u16 || dst_capacity.to_u64() > MAX_BAG_SLOTS {
+        return .None
+    }
+    if src_mcp1.len() == 0u64 || component.is_empty_canonical_patch(src_mcp1) {
+        let empty: [u8; 12] = marrow.empty_mcp1_patch()
+        let out: Vec<u8> = Vec.with_capacity<u8>(12u64)
+        let i: u64 = 0u64
+        while i < 12u64 {
+            out.push(empty[i])
+            i += 1u64
+        }
+        return .Some(move out)
+    }
+    let .Some(p) = component.decode_patch(src_mcp1) else { return .None }
+    if p.get_payload(KEY_BACKPACK_COMP) is .Some(inmb) {
+        let .Some(data) = decode_bag_data(inmb) else { return .None }
+        if bag_data_min_len(data) > dst_capacity.to_u64() {
+            return .None
+        }
+    }
+    component.encode_patch_checked(p)
+}

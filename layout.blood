@@ -1,0 +1,160 @@
+namespace inmis
+
+// Pure, zero-allocation `BackpackScreen` geometry matching upstream
+// `BackpackScreenHandler` and `BackpackHandledScreen` pixel-for-pixel, with
+// automatic vertical-scrollbar fallback when a custom-configured tier (or
+// very small viewport / high `guiScale`) exceeds the logical screen height.
+
+/// Outer panel padding in GUI pixels (matches upstream `padding = 8`).
+pub const UI_PADDING: i32 = 8i32
+
+/// Title band height in GUI pixels (matches upstream `titleSpace = 10`).
+pub const UI_TITLE_SPACE: i32 = 10i32
+
+/// Standard Minecraft slot pitch in GUI pixels (`18x18`).
+pub const UI_SLOT_PX: i32 = 18i32
+
+/// Width reserved for the optional vertical scrollbar track + gap (`12 + 4`).
+pub const UI_SCROLLBAR_W: i32 = 12i32
+
+/// Gap between the backpack slot grid and the optional scrollbar track.
+pub const UI_SCROLLBAR_GAP: i32 = 4i32
+
+/// Computed integer-pixel layout for `BackpackScreen`.
+@derive(Copy, Eq)
+pub struct BackpackLayout {
+    /// Panel left X in logical GUI pixels.
+    pub panel_x: i32
+    /// Panel top Y in logical GUI pixels.
+    pub panel_y: i32
+    /// Total panel width (including scrollbar when `has_scrollbar` is true).
+    pub panel_w: i32
+    /// Total panel height.
+    pub panel_h: i32
+    /// Content width excluding scrollbar area (used to center grids).
+    pub body_w: i32
+    /// Backpack columns per row.
+    pub row_width: i32
+    /// Total backpack rows.
+    pub total_rows: i32
+    /// Visible backpack rows (equals `total_rows` when `has_scrollbar == false`).
+    pub visible_rows: i32
+    /// Whether a vertical scrollbar is shown to avoid vertical clipping.
+    pub has_scrollbar: bool
+    /// Backpack title X.
+    pub title_x: i32
+    /// Backpack title Y (upstream `panel_y + 7`).
+    pub title_y: i32
+    /// Player `"Inventory"` label X.
+    pub inv_title_x: i32
+    /// Player `"Inventory"` label Y (upstream `panel_y + panel_h - 94`).
+    pub inv_title_y: i32
+    /// Top-left X of backpack slot `(0, 0)` (18x18 outer rect).
+    pub bag_x: i32
+    /// Top-left Y of backpack slot `(0, 0)` (18x18 outer rect).
+    pub bag_y: i32
+    /// Top-left X of player inventory slot `(0, 0)` (18x18 outer rect).
+    pub inv_x: i32
+    /// Top-left Y of player inventory slot `(0, 0)` (18x18 outer rect).
+    pub inv_y: i32
+    /// Scrollbar track X (valid when `has_scrollbar`).
+    pub scroll_x: i32
+    /// Scrollbar track Y (valid when `has_scrollbar`).
+    pub scroll_y: i32
+    /// Scrollbar track height (valid when `has_scrollbar`).
+    pub scroll_h: i32
+}
+
+/// Computes the integer-pixel `BackpackLayout` for `(row_width, total_rows)` inside `(vp_w, vp_h)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_backpack_layout(row_width: u8, total_rows: u8, vp_w: f32, vp_h: f32) -> BackpackLayout {
+    let rw: i32 = if row_width < 1u8 { 1i32 } else { row_width.to_i32() }
+    let tr: i32 = if total_rows < 1u8 { 1i32 } else { total_rows.to_i32() }
+    let vw: i32 = if std.f32.is_finite(vp_w) && vp_w > 0.0f32 { std.f32.floor(vp_w).to_i32() } else { 640i32 }
+    let vh: i32 = if std.f32.is_finite(vp_h) && vp_h > 0.0f32 { std.f32.floor(vp_h).to_i32() } else { 360i32 }
+
+    // Upstream fixed vertical chrome: padding*2 + titleSpace*2 + 8 + 4*18 = 116 px.
+    let fixed_h: i32 = UI_PADDING * 2i32 + UI_TITLE_SPACE * 2i32 + 8i32 + 4i32 * UI_SLOT_PX
+    let avail_h: i32 = vh - 6i32 - fixed_h
+    let max_vis: i32 = if avail_h >= UI_SLOT_PX { avail_h / UI_SLOT_PX } else { 1i32 }
+    let vis: i32 = if tr <= max_vis { tr } else { max_vis }
+    let has_sb: bool = vis < tr
+
+    let cols_max: i32 = if rw > 9i32 { rw } else { 9i32 }
+    let body_w: i32 = UI_PADDING * 2i32 + cols_max * UI_SLOT_PX
+    let panel_w: i32 = if has_sb { body_w + UI_SCROLLBAR_GAP + UI_SCROLLBAR_W } else { body_w }
+    let panel_h: i32 = fixed_h + vis * UI_SLOT_PX
+
+    let px: i32 = if vw > panel_w { (vw - panel_w) / 2i32 } else { 0i32 }
+    let py: i32 = if vh > panel_h { (vh - panel_h) / 2i32 } else { 0i32 }
+
+    let bag_x: i32 = px + body_w / 2i32 - rw * 9i32
+    let bag_y: i32 = py + UI_PADDING + UI_TITLE_SPACE
+    let inv_x: i32 = px + body_w / 2i32 - 9i32 * 9i32
+    let inv_y: i32 = py + panel_h - UI_PADDING - 4i32 * UI_SLOT_PX - 3i32
+
+    let scroll_x: i32 = px + body_w - UI_PADDING + UI_SCROLLBAR_GAP
+    let scroll_y: i32 = bag_y
+    let scroll_h: i32 = vis * UI_SLOT_PX
+
+    BackpackLayout {
+        panel_x: px
+        panel_y: py
+        panel_w: panel_w
+        panel_h: panel_h
+        body_w: body_w
+        row_width: rw
+        total_rows: tr
+        visible_rows: vis
+        has_scrollbar: has_sb
+        title_x: px + UI_PADDING
+        title_y: py + 7i32
+        inv_title_x: inv_x
+        inv_title_y: py + panel_h - 94i32
+        bag_x: bag_x
+        bag_y: bag_y
+        inv_x: inv_x
+        inv_y: inv_y
+        scroll_x: scroll_x
+        scroll_y: scroll_y
+        scroll_h: scroll_h
+    }
+}
+
+/// Returns the 18x18 outer `marrow.Rect` for backpack slot `(col, vis_row)`.
+@budget(max_heap_allocs: 0)
+pub fn layout_bag_slot_rect(lay: BackpackLayout, col: i32, vis_row: i32) -> marrow.Rect {
+    marrow.rect(
+        (lay.bag_x + col * UI_SLOT_PX).to_f32(),
+        (lay.bag_y + vis_row * UI_SLOT_PX).to_f32(),
+        18.0f32,
+        18.0f32,
+    )
+}
+
+/// Returns the 18x18 outer `marrow.Rect` for player inventory `(col: 0..9, row: 0..4)` where `row == 3` is the hotbar.
+@budget(max_heap_allocs: 0)
+pub fn layout_player_slot_rect(lay: BackpackLayout, col: i32, row: i32) -> marrow.Rect {
+    let gap: i32 = if row == 3i32 { 4i32 } else { 0i32 }
+    marrow.rect(
+        (lay.inv_x + col * UI_SLOT_PX).to_f32(),
+        (lay.inv_y + row * UI_SLOT_PX + gap).to_f32(),
+        18.0f32,
+        18.0f32,
+    )
+}
+
+/// Returns the outer panel `marrow.Rect`.
+@budget(max_heap_allocs: 0)
+pub fn layout_panel_rect(lay: BackpackLayout) -> marrow.Rect {
+    marrow.rect(lay.panel_x.to_f32(), lay.panel_y.to_f32(), lay.panel_w.to_f32(), lay.panel_h.to_f32())
+}
+
+/// Returns `true` when the entire panel fits inside `(vp_w, vp_h)` with zero clipping.
+@budget(max_heap_allocs: 0)
+pub fn layout_fits_viewport(lay: BackpackLayout, vp_w: i32, vp_h: i32) -> bool {
+    lay.panel_x >= 0i32
+        && lay.panel_y >= 0i32
+        && lay.panel_x + lay.panel_w <= vp_w
+        && lay.panel_y + lay.panel_h <= vp_h
+}

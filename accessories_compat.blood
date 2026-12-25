@@ -1,0 +1,242 @@
+namespace inmis
+
+// Wire-compatible binary IPC codec for `MarrowMC/accessories` (`accessories.api.v1`).
+// Matches `accessories/api.blood` and `accessories/save_codec.blood` byte-for-byte.
+//
+// `Core.service_exists` / `Core.service_call` merged on `MarrowMC/marrow` `main`
+// in PR #591 (`ff00532e6`), after `snap-259ac118` (`GAP-INMIS-03`). Once a
+// post-#591 runtime snapshot is active and `accessories` exposes `on_service_call`,
+// `hooks.blood` invokes these exact encoded frames directly over `Core.service_call`.
+
+/// Canonical `accessories` service identifier.
+pub const ACC_SERVICE_ID: str = "accessories.api.v1"
+
+/// Canonical `accessories` `back` slot name.
+pub const ACC_SLOT_BACK: str = "back"
+
+/// `accessories.api.v1` frame version byte.
+pub const ACC_API_VERSION: u8 = 1u8
+
+/// `accessories.api.v1` opcode: list all non-empty equipped stacks.
+pub const ACC_OP_GET_EQUIPPED: u16 = 2u16
+
+/// `accessories.api.v1` opcode: read one `(slot_hash, index, cosmetic)` slot.
+pub const ACC_OP_GET_SLOT: u16 = 3u16
+
+/// `accessories.api.v1` opcode: write one `(slot_hash, index, cosmetic)` slot.
+pub const ACC_OP_SET_SLOT: u16 = 4u16
+
+/// `accessories.api.v1` opcode: register a declarative `AccessorySpec`.
+pub const ACC_OP_REGISTER_SPEC: u16 = 8u16
+
+/// `accessories.api.v1` status: success.
+pub const ACC_STATUS_OK: u8 = 0u8
+
+/// Maximum slots per `accessories` slot type accepted on decode.
+pub const ACC_MAX_SLOTS_PER_TYPE: u32 = 64u32
+
+/// Maximum entries accepted in one `ACC_OP_GET_EQUIPPED` response.
+pub const ACC_MAX_ENTRIES: u64 = 512u64
+
+/// One equipped stack entry mirrored from `accessories.api.v1`.
+@derive(Copy, Eq)
+pub struct AccSlotEntry {
+    /// `xxh64(slot_name, 0)`.
+    pub slot_hash: u64
+    /// Zero-based slot index within the slot type.
+    pub index: u32
+    /// `true` for a cosmetic override slot.
+    pub cosmetic: bool
+    /// Render visibility toggle.
+    pub visible: bool
+    /// Full 64-bit item ID hash (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id`.
+    pub meta_id: u32
+    /// Stack count (`0` when empty).
+    pub count: u32
+    /// Durability damage.
+    pub damage: u32
+    /// Maximum durability.
+    pub max_damage: u32
+    /// `accessories` internal `comp_id` (round-tripped untouched on `SetSlot`).
+    pub comp_id: u32
+    /// Maximum stack size (`1..=99`).
+    pub max_stack: u16
+    /// `accessories` stack flags (round-tripped untouched on `SetSlot`).
+    pub flags: u16
+    /// Vanilla `ITEM_EQUIP_*` slot code (`0..=7`).
+    pub equip_slot: u8
+}
+
+/// Returns `xxh64("accessories.api.v1", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn acc_service_hash() -> u64 {
+    prim.id_hash_full(ACC_SERVICE_ID)
+}
+
+/// Returns `xxh64("back", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn acc_back_slot_hash() -> u64 {
+    prim.id_hash_full(ACC_SLOT_BACK)
+}
+
+/// Encodes an `ACC_OP_GET_EQUIPPED` request (18 bytes).
+pub fn acc_encode_get_equipped(uuid_hi: u64, uuid_lo: u64, include_cosmetics: bool) -> [u8; 18] {
+    let out: [u8; 18] = [0u8; 18]
+    out[0u64] = ACC_API_VERSION
+    wire.put_u64_le(mut out, 1u64, uuid_hi)
+    wire.put_u64_le(mut out, 9u64, uuid_lo)
+    out[17u64] = if include_cosmetics { 1u8 } else { 0u8 }
+    out
+}
+
+/// Encodes an `ACC_OP_GET_SLOT` request (30 bytes).
+pub fn acc_encode_get_slot(uuid_hi: u64, uuid_lo: u64, slot_hash: u64, index: u32, cosmetic: bool) -> [u8; 30] {
+    let out: [u8; 30] = [0u8; 30]
+    out[0u64] = ACC_API_VERSION
+    wire.put_u64_le(mut out, 1u64, uuid_hi)
+    wire.put_u64_le(mut out, 9u64, uuid_lo)
+    wire.put_u64_le(mut out, 17u64, slot_hash)
+    wire.put_u32_le(mut out, 25u64, index)
+    out[29u64] = if cosmetic { 1u8 } else { 0u8 }
+    out
+}
+
+/// Encodes an `ACC_OP_SET_SLOT` request matching `accessories/save_codec.blood` `bw_put_stack`.
+pub fn acc_encode_set_slot(uuid_hi: u64, uuid_lo: u64, e: AccSlotEntry) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(ACC_API_VERSION)
+    b.push_u64_le(uuid_hi)
+    b.push_u64_le(uuid_lo)
+    b.push_u64_le(e.slot_hash)
+    b.push_u32_le(e.index)
+    b.push_byte(if e.cosmetic { 1u8 } else { 0u8 })
+    if e.item_hash == 0u64 || e.count == 0u32 {
+        b.push_byte(0u8)
+    } else {
+        b.push_byte(1u8)
+        b.push_u64_le(e.item_hash)
+        b.push_u32_le(e.meta_id)
+        b.push_u32_le(e.count)
+        b.push_u32_le(e.damage)
+        b.push_u32_le(e.max_damage)
+        b.push_u32_le(e.comp_id)
+        b.push_u16_le(e.max_stack)
+        b.push_u16_le(e.flags)
+        b.push_byte(e.equip_slot)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an `ACC_OP_REGISTER_SPEC` request for one backpack item.
+/// `can_equip_from_use` is `false` so right-clicking a backpack opens it instead of equipping it.
+pub fn acc_encode_register_backpack_spec(
+    item_hash: u64,
+    allow_equip: bool,
+    equip_sound_hash: u64,
+    hide_default_render: bool,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    b.push_byte(ACC_API_VERSION)
+    b.push_u64_le(item_hash)
+    b.push_byte(0u8) // DropRule.Default
+    b.push_u16_le(1u16) // max_stack = 1
+    let bits: u8 = 2u8 // allow_unequip = true; can_equip_from_use = false
+    if allow_equip { bits = bits | 1u8 }
+    if hide_default_render { bits = bits | 16u8 }
+    b.push_byte(bits)
+    b.push_u64_le(equip_sound_hash)
+    b.push_byte(0u8) // piglin_neutral = Default
+    b.push_byte(0u8) // walk_on_snow = Default
+    b.push_byte(0u8) // can_freeze = Default
+    b.push_byte(0u8) // gaze_disguise = Default
+    b.push_u32_le(0u32) // fortune_bonus = 0
+    b.push_u32_le(0u32) // looting_bonus = 0
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn acc_read_entry(raw: [u8], mut pos: u64) -> Option<AccSlotEntry> {
+    if raw.len() - pos < 14u64 {
+        return .None
+    }
+    let sh: u64 = wire.get_u64_le(raw, pos)
+    let idx: u32 = wire.get_u32_le(raw, pos + 8u64)
+    let fl: u8 = raw[pos + 12u64]
+    let tag: u8 = raw[pos + 13u64]
+    pos += 14u64
+    if (fl & 0xFCu8) != 0u8 || idx >= ACC_MAX_SLOTS_PER_TYPE {
+        return .None
+    }
+    if tag == 0u8 {
+        return .Some(AccSlotEntry {
+            slot_hash: sh, index: idx,
+            cosmetic: (fl & 1u8) != 0u8, visible: (fl & 2u8) != 0u8,
+            item_hash: 0u64, meta_id: 0u32, count: 0u32,
+            damage: 0u32, max_damage: 0u32, comp_id: 0u32,
+            max_stack: 64u16, flags: 0u16, equip_slot: 0u8,
+        })
+    }
+    if tag != 1u8 || raw.len() - pos < 33u64 {
+        return .None
+    }
+    let ih: u64 = wire.get_u64_le(raw, pos)
+    let mid: u32 = wire.get_u32_le(raw, pos + 8u64)
+    let cnt: u32 = wire.get_u32_le(raw, pos + 12u64)
+    let dmg: u32 = wire.get_u32_le(raw, pos + 16u64)
+    let mdmg: u32 = wire.get_u32_le(raw, pos + 20u64)
+    let cid: u32 = wire.get_u32_le(raw, pos + 24u64)
+    let ms: u16 = wire.get_u16_le(raw, pos + 28u64)
+    let sfl: u16 = wire.get_u16_le(raw, pos + 30u64)
+    let eq: u8 = raw[pos + 32u64]
+    pos += 33u64
+    if ih == 0u64 || cnt == 0u32 || cnt > VANILLA_MAX_STACK || mid == META_ID_INVALID {
+        return .None
+    }
+    if ms == 0u16 || ms > 99u16 || eq > 7u8 {
+        return .None
+    }
+    .Some(AccSlotEntry {
+        slot_hash: sh, index: idx,
+        cosmetic: (fl & 1u8) != 0u8, visible: (fl & 2u8) != 0u8,
+        item_hash: ih, meta_id: mid, count: cnt,
+        damage: dmg, max_damage: mdmg, comp_id: cid,
+        max_stack: ms, flags: sfl, equip_slot: eq,
+    })
+}
+
+/// Decodes an `ACC_OP_GET_SLOT` or `ACC_OP_SET_SLOT` response (`kind == 2`).
+pub fn acc_decode_slot_response(raw: [u8]) -> Option<AccSlotEntry> {
+    if raw.len() < 3u64 || raw[0u64] != ACC_API_VERSION || raw[1u64] != ACC_STATUS_OK || raw[2u64] != 2u8 {
+        return .None
+    }
+    let pos: u64 = 3u64
+    let .Some(e) = acc_read_entry(raw, mut pos) else { return .None }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(e)
+}
+
+/// Decodes an `ACC_OP_GET_EQUIPPED` response (`kind == 3`).
+pub fn acc_decode_entries_response(raw: [u8]) -> Option<Vec<AccSlotEntry>> {
+    if raw.len() < 5u64 || raw[0u64] != ACC_API_VERSION || raw[1u64] != ACC_STATUS_OK || raw[2u64] != 3u8 {
+        return .None
+    }
+    let n: u64 = wire.get_u16_le(raw, 3u64).to_u64()
+    if n > ACC_MAX_ENTRIES || n > (raw.len() - 5u64) / 14u64 {
+        return .None
+    }
+    let pos: u64 = 5u64
+    let out: Vec<AccSlotEntry> = Vec.with_capacity<AccSlotEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(e) = acc_read_entry(raw, mut pos) else { return .None }
+        out.push(e)
+        i += 1u64
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    .Some(move out)
+}

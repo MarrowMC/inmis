@@ -1,0 +1,527 @@
+namespace inmis
+
+// Configuration model, `config/inmis.bcfg` persistence, color/identifier
+// parsing, and bounded binary sync codec matching upstream `InmisClothConfig`
+// (Draylar/inmis 2.8.1).
+
+/// Maximum number of item IDs allowed in `Config.blacklist`.
+pub const MAX_BLACKLIST_ENTRIES: u64 = 256u64
+
+/// Maximum UTF-8 byte length of one item or sound identifier in config.
+pub const MAX_ID_BYTES: u64 = 128u64
+
+/// Default `guiTitleColor` RGB string matching upstream `InmisClothConfig`.
+pub const DEFAULT_GUI_TITLE_COLOR_STR: str = "0x404040"
+
+/// Default `guiTitleColor` packed as `0xRRGGBBFF`.
+pub const DEFAULT_GUI_TITLE_COLOR_RGBA: u32 = 0x4040_40FFu32
+
+/// Configurable properties for one backpack tier (matches upstream `BackpackInfo`).
+pub struct BackpackTierConfig {
+    /// Short tier name (for example `"frayed"`).
+    pub name: str
+    /// Columns per row (`1..=MAX_ROW_WIDTH`).
+    pub row_width: u8
+    /// Number of rows (`1..=MAX_NUM_ROWS`, with `row_width * num_rows <= MAX_BAG_SLOTS`).
+    pub num_rows: u8
+    /// Whether the tier is immune to fire and lava (registered statically in `MCNT`).
+    pub is_fire_immune: bool
+    /// Whether the tier is dyeable (registered statically via `minecraft:crafting_dye`).
+    pub dyeable: bool
+    /// Sound event ID played when opening this tier.
+    pub open_sound: str
+    /// Precomputed `xxh64(open_sound, 0)`.
+    pub open_sound_hash: u64
+}
+
+/// Complete Inmis configuration matching upstream `InmisClothConfig` (2.8.1).
+pub struct Config {
+    /// Per-tier dimensions, flags, and open sounds (8 built-in tiers in canonical order).
+    pub backpacks: Vec<BackpackTierConfig>
+    /// If `true`, only items with `max_stack == 1` may be inserted into backpacks.
+    pub unstackables_only: bool
+    /// If `true`, shulker boxes cannot be placed inside backpacks.
+    pub disable_shulkers: bool
+    /// Normalized `ns:path` item IDs blocked from entering backpacks.
+    pub blacklist: Vec<str>
+    /// Precomputed `xxh64` hashes aligned with `blacklist` for zero-alloc lookup.
+    pub blacklist_hashes: Vec<u64>
+    /// Whether backpacks play their `open_sound` when opened.
+    pub play_sound: bool
+    /// If `true`, right-click opening is disabled; only equipped armor/accessory backpacks open via keybind.
+    pub require_armor_trinket_to_open: bool
+    /// Whether backpacks may be used in the chestplate armor slot.
+    pub allow_backpacks_in_chestplate: bool
+    /// Whether `accessories` `back`-slot integration is enabled (upstream `enableTrinketCompatibility`).
+    pub enable_trinket_compatibility: bool
+    /// If `true`, backpacks in armor/accessory slots scatter their contents on death (when `!keepInventory`).
+    pub spill_armor_backpacks_on_death: bool
+    /// If `true`, backpacks in main/offhand slots scatter their contents on death (when `!keepInventory`).
+    pub spill_main_backpacks_on_death: bool
+    /// Whether backpacks worn in the `accessories` `back` slot render in 3D (upstream `trinketRendering`).
+    pub trinket_rendering: bool
+    /// Raw `guiTitleColor` text (for example `"0x404040"`).
+    pub gui_title_color: str
+    /// Parsed `guiTitleColor` packed as `0xRRGGBBFF`.
+    pub gui_title_rgba: u32
+}
+
+/// Clones a `BackpackTierConfig`.
+pub fn tier_config_clone(t: BackpackTierConfig) -> BackpackTierConfig {
+    BackpackTierConfig {
+        name: t.name.clone()
+        row_width: t.row_width
+        num_rows: t.num_rows
+        is_fire_immune: t.is_fire_immune
+        dyeable: t.dyeable
+        open_sound: t.open_sound.clone()
+        open_sound_hash: t.open_sound_hash
+    }
+}
+
+/// Clones a `Config`.
+pub fn config_clone(c: Config) -> Config {
+    let bps: Vec<BackpackTierConfig> = Vec.with_capacity<BackpackTierConfig>(c.backpacks.len())
+    let i: u64 = 0u64
+    while i < c.backpacks.len() {
+        bps.push(tier_config_clone(c.backpacks[i]))
+        i += 1u64
+    }
+    let bl: Vec<str> = Vec.with_capacity<str>(c.blacklist.len())
+    let blh: Vec<u64> = Vec.with_capacity<u64>(c.blacklist_hashes.len())
+    let j: u64 = 0u64
+    while j < c.blacklist.len() {
+        bl.push(c.blacklist[j].clone())
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < c.blacklist_hashes.len() {
+        blh.push(c.blacklist_hashes[k])
+        k += 1u64
+    }
+    Config {
+        backpacks: move bps
+        unstackables_only: c.unstackables_only
+        disable_shulkers: c.disable_shulkers
+        blacklist: move bl
+        blacklist_hashes: move blh
+        play_sound: c.play_sound
+        require_armor_trinket_to_open: c.require_armor_trinket_to_open
+        allow_backpacks_in_chestplate: c.allow_backpacks_in_chestplate
+        enable_trinket_compatibility: c.enable_trinket_compatibility
+        spill_armor_backpacks_on_death: c.spill_armor_backpacks_on_death
+        spill_main_backpacks_on_death: c.spill_main_backpacks_on_death
+        trinket_rendering: c.trinket_rendering
+        gui_title_color: c.gui_title_color.clone()
+        gui_title_rgba: c.gui_title_rgba
+    }
+}
+
+/// Returns the default `Config` matching upstream `InmisClothConfig` 2.8.1.
+pub fn config_default() -> Config {
+    let bps: Vec<BackpackTierConfig> = Vec.with_capacity<BackpackTierConfig>(TIER_COUNT)
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        let bt: BuiltinTier = builtin_tier(i)
+        let snd: str = bt.open_sound.clone()
+        let sh: u64 = prim.id_hash_full(snd)
+        bps.push(BackpackTierConfig {
+            name: bt.name.clone()
+            row_width: bt.row_width
+            num_rows: bt.num_rows
+            is_fire_immune: bt.fire_immune
+            dyeable: bt.dyeable
+            open_sound: move snd
+            open_sound_hash: sh
+        })
+        i += 1u64
+    }
+    Config {
+        backpacks: move bps
+        unstackables_only: false
+        disable_shulkers: true
+        blacklist: Vec.new<str>()
+        blacklist_hashes: Vec.new<u64>()
+        play_sound: true
+        require_armor_trinket_to_open: false
+        allow_backpacks_in_chestplate: true
+        enable_trinket_compatibility: true
+        spill_armor_backpacks_on_death: false
+        spill_main_backpacks_on_death: false
+        trinket_rendering: true
+        gui_title_color: DEFAULT_GUI_TITLE_COLOR_STR.clone()
+        gui_title_rgba: DEFAULT_GUI_TITLE_COLOR_RGBA
+    }
+}
+
+/// Clamps `(row_width, num_rows)` into valid bounds (`1..=18`, `1..=14`, product `<= 256`).
+@budget(max_heap_allocs: 0)
+pub fn clamp_tier_dims(raw_w: u64, raw_h: u64) -> (u8, u8) {
+    let w: u64 = if raw_w < 1u64 { 1u64 } else if raw_w > MAX_ROW_WIDTH.to_u64() { MAX_ROW_WIDTH.to_u64() } else { raw_w }
+    let h: u64 = if raw_h < 1u64 { 1u64 } else if raw_h > MAX_NUM_ROWS.to_u64() { MAX_NUM_ROWS.to_u64() } else { raw_h }
+    while w * h > MAX_BAG_SLOTS && h > 1u64 {
+        h -= 1u64
+    }
+    (w.to_u8(), h.to_u8())
+}
+
+/// Returns `(row_width, num_rows)` for `tier_idx` (`0..8`) from `cfg` (falling back to built-in defaults).
+@budget(max_heap_allocs: 0)
+pub fn config_tier_dims(cfg: Config, tier_idx: u8) -> (u8, u8) {
+    let idx: u64 = tier_idx.to_u64()
+    if idx < cfg.backpacks.len() {
+        let t: (u8, u8) = clamp_tier_dims(cfg.backpacks[idx].row_width.to_u64(), cfg.backpacks[idx].num_rows.to_u64())
+        return t
+    }
+    (9u8, 1u8)
+}
+
+/// Returns configured slot capacity (`row_width * num_rows`) for `tier_idx`.
+@budget(max_heap_allocs: 0)
+pub fn config_tier_capacity(cfg: Config, tier_idx: u8) -> u16 {
+    let (w, h): (u8, u8) = config_tier_dims(cfg, tier_idx)
+    (w.to_u16()) * (h.to_u16())
+}
+
+/// Returns the precomputed `open_sound` hash for `tier_idx`.
+@budget(max_heap_allocs: 0)
+pub fn config_tier_sound_hash(cfg: Config, tier_idx: u8) -> u64 {
+    let idx: u64 = tier_idx.to_u64()
+    if idx < cfg.backpacks.len() && cfg.backpacks[idx].open_sound_hash != 0u64 {
+        return cfg.backpacks[idx].open_sound_hash
+    }
+    prim.id_hash_full(SOUND_EQUIP_LEATHER)
+}
+
+/// Returns `true` when `item_hash` is listed in `cfg.blacklist_hashes`.
+@budget(max_heap_allocs: 0)
+pub fn config_is_blacklisted(cfg: Config, item_hash: u64) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < cfg.blacklist_hashes.len() {
+        if cfg.blacklist_hashes[i] == item_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_ns_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_path_char(b: u8) -> bool {
+    is_valid_ns_char(b) || b == '/'
+}
+
+/// Validates and normalizes a Minecraft resource identifier (`"path"` -> `"minecraft:path"`).
+pub fn normalize_resource_id(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if s.is_empty() || s.len() > MAX_ID_BYTES {
+        return .None
+    }
+    let colon_idx: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == ':' {
+            if colon_idx != s.len() {
+                return .None
+            }
+            colon_idx = i
+        }
+        i += 1u64
+    }
+    if colon_idx == 0u64 || colon_idx + 1u64 == s.len() {
+        return .None
+    }
+    if colon_idx == s.len() {
+        let j: u64 = 0u64
+        while j < s.len() {
+            if !is_valid_path_char(s.byte(j)) {
+                return .None
+            }
+            j += 1u64
+        }
+        let out: str = "minecraft:".clone()
+        out.push(s)
+        if out.len() > MAX_ID_BYTES {
+            return .None
+        }
+        return .Some(move out)
+    }
+    let a: u64 = 0u64
+    while a < colon_idx {
+        if !is_valid_ns_char(s.byte(a)) {
+            return .None
+        }
+        a += 1u64
+    }
+    let p: u64 = colon_idx + 1u64
+    while p < s.len() {
+        if !is_valid_path_char(s.byte(p)) {
+            return .None
+        }
+        p += 1u64
+    }
+    .Some(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+/// Parses an upstream `guiTitleColor` (`"0x404040"`, `"0X404040"`, `"#404040"`, or decimal `0..=16777215`)
+/// into packed `0xRRGGBBFF`. Returns `.None` on malformed or out-of-range input.
+pub fn parse_gui_title_color(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    if s.is_empty() || s.len() > 16u64 {
+        return .None
+    }
+    let hex_start: u64 = 0u64
+    let is_hex: bool = false
+    if s.len() >= 2u64 && s.byte(0u64) == '0' && (s.byte(1u64) == 'x' || s.byte(1u64) == 'X') {
+        hex_start = 2u64
+        is_hex = true
+    } else if s.byte(0u64) == '#' {
+        hex_start = 1u64
+        is_hex = true
+    }
+    if is_hex {
+        let digits: u64 = s.len() - hex_start
+        if digits == 0u64 || digits > 6u64 {
+            return .None
+        }
+        let val: u32 = 0u32
+        let i: u64 = hex_start
+        while i < s.len() {
+            let .Some(n) = hex_nibble(s.byte(i)) else { return .None }
+            val = (val << 4u32) | n
+            i += 1u64
+        }
+        return .Some((val << 8u32) | 0xFFu32)
+    }
+    let v: u64 = std.num.parse_u64(s) ?? 0xFFFF_FFFFu64
+    if v > 0x00FF_FFFFu64 {
+        return .None
+    }
+    .Some(((v.to_u32()) << 8u32) | 0xFFu32)
+}
+
+/// Formats a packed `0xRRGGBBFF` color as `"0xRRGGBB"`.
+pub fn format_gui_title_color(rgba: u32) -> str {
+    let rgb: u32 = (rgba >> 8u32) & 0x00FF_FFFFu32
+    let digits: str = "0123456789ABCDEF"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte('0')
+    b.push_byte('x')
+    let shift: i32 = 20i32
+    while shift >= 0i32 {
+        let nib: u64 = ((rgb >> shift.to_u32()) & 0xFu32).to_u64()
+        b.push_byte(digits.byte(nib))
+        shift -= 4i32
+    }
+    b.to_str() ?? DEFAULT_GUI_TITLE_COLOR_STR.clone()
+}
+
+/// Replaces `cfg.blacklist` from a comma-separated list of item IDs, deduplicating and skipping invalid tokens.
+pub fn config_set_blacklist_csv(mut cfg: Config, csv: str) {
+    cfg.blacklist.clear()
+    cfg.blacklist_hashes.clear()
+    let parts: Vec<str> = csv.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() && cfg.blacklist.len() < MAX_BLACKLIST_ENTRIES {
+        if normalize_resource_id(parts[i]) is .Some(norm) {
+            let h: u64 = prim.id_hash_full(norm)
+            if !config_is_blacklisted(cfg, h) {
+                cfg.blacklist.push(move norm)
+                cfg.blacklist_hashes.push(h)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Adds one normalized item ID to `cfg.blacklist`. Returns `true` if newly added.
+pub fn config_blacklist_add(mut cfg: Config, raw_id: str) -> bool {
+    if cfg.blacklist.len() >= MAX_BLACKLIST_ENTRIES {
+        return false
+    }
+    let .Some(norm) = normalize_resource_id(raw_id) else { return false }
+    let h: u64 = prim.id_hash_full(norm)
+    if config_is_blacklisted(cfg, h) {
+        return false
+    }
+    cfg.blacklist.push(move norm)
+    cfg.blacklist_hashes.push(h)
+    true
+}
+
+/// Removes one item ID from `cfg.blacklist`. Returns `true` if present and removed.
+pub fn config_blacklist_remove(mut cfg: Config, raw_id: str) -> bool {
+    let .Some(norm) = normalize_resource_id(raw_id) else { return false }
+    let h: u64 = prim.id_hash_full(norm)
+    let out_s: Vec<str> = Vec.with_capacity<str>(cfg.blacklist.len())
+    let out_h: Vec<u64> = Vec.with_capacity<u64>(cfg.blacklist_hashes.len())
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < cfg.blacklist.len() {
+        if i < cfg.blacklist_hashes.len() && cfg.blacklist_hashes[i] == h {
+            removed = true
+        } else {
+            out_s.push(cfg.blacklist[i].clone())
+            if i < cfg.blacklist_hashes.len() {
+                out_h.push(cfg.blacklist_hashes[i])
+            }
+        }
+        i += 1u64
+    }
+    cfg.blacklist = move out_s
+    cfg.blacklist_hashes = move out_h
+    removed
+}
+
+/// Joins `cfg.blacklist` into a comma-separated string.
+pub fn config_blacklist_csv(cfg: Config) -> str {
+    std.text.join(cfg.blacklist, ",")
+}
+
+/// Parses a boolean config token (`true`/`false`/`1`/`0`/`on`/`off`/`yes`/`no`).
+pub fn parse_bool_str(raw: str) -> Option<bool> {
+    let s: str = raw.trim()
+    if s == "true" || s == "1" || s == "on" || s == "yes" || s == "TRUE" || s == "ON" {
+        .Some(true)
+    } else if s == "false" || s == "0" || s == "off" || s == "no" || s == "FALSE" || s == "OFF" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn load_bool(key: str, def: bool) -> bool needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    if raw.trim().is_empty() {
+        return def
+    }
+    parse_bool_str(raw) ?? def
+}
+
+/// Loads `Config` from `config/inmis.bcfg` via `marrow.Save`, falling back cleanly to defaults.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let cfg: Config = config_default()
+    cfg.unstackables_only = load_bool("unstackablesOnly", cfg.unstackables_only)
+    cfg.disable_shulkers = load_bool("disableShulkers", cfg.disable_shulkers)
+    cfg.play_sound = load_bool("playSound", cfg.play_sound)
+    cfg.require_armor_trinket_to_open = load_bool("requireArmorTrinketToOpen", cfg.require_armor_trinket_to_open)
+    cfg.allow_backpacks_in_chestplate = load_bool("allowBackpacksInChestplate", cfg.allow_backpacks_in_chestplate)
+    cfg.enable_trinket_compatibility = load_bool("enableTrinketCompatibility", cfg.enable_trinket_compatibility)
+    cfg.spill_armor_backpacks_on_death = load_bool("spillArmorBackpacksOnDeath", cfg.spill_armor_backpacks_on_death)
+    cfg.spill_main_backpacks_on_death = load_bool("spillMainBackpacksOnDeath", cfg.spill_main_backpacks_on_death)
+    cfg.trinket_rendering = load_bool("trinketRendering", cfg.trinket_rendering)
+
+    let bl_raw: str = marrow.Save.cfg_get("blacklist", "")
+    if !bl_raw.trim().is_empty() {
+        config_set_blacklist_csv(mut cfg, bl_raw)
+    }
+
+    let col_raw: str = marrow.Save.cfg_get("guiTitleColor", "")
+    if !col_raw.trim().is_empty() {
+        if parse_gui_title_color(col_raw) is .Some(rgba) {
+            cfg.gui_title_color = col_raw.trim()
+            cfg.gui_title_rgba = rgba
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        let bt: BuiltinTier = builtin_tier(i)
+        let nm: str = bt.name.clone()
+        let kw: str = "backpacks.$nm.rowWidth"
+        let kh: str = "backpacks.$nm.numberOfRows"
+        let ks: str = "backpacks.$nm.openSound"
+        let rw_s: str = marrow.Save.cfg_get(kw, "").trim()
+        let rh_s: str = marrow.Save.cfg_get(kh, "").trim()
+        let rw: u64 = if rw_s.is_empty() { bt.row_width.to_u64() } else { std.num.parse_u64(rw_s) ?? bt.row_width.to_u64() }
+        let rh: u64 = if rh_s.is_empty() { bt.num_rows.to_u64() } else { std.num.parse_u64(rh_s) ?? bt.num_rows.to_u64() }
+        let (cw, ch): (u8, u8) = clamp_tier_dims(rw, rh)
+        cfg.backpacks[i].row_width = cw
+        cfg.backpacks[i].num_rows = ch
+
+        let snd_raw: str = marrow.Save.cfg_get(ks, "").trim()
+        if !snd_raw.is_empty() {
+            let norm: str = normalize_resource_id(snd_raw) ?? SOUND_EQUIP_LEATHER.clone()
+            cfg.backpacks[i].open_sound_hash = prim.id_hash_full(norm)
+            cfg.backpacks[i].open_sound = move norm
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+/// Persists `cfg` to `config/inmis.bcfg` via `marrow.Save` (never writes transient UI state).
+pub fn config_save(cfg: Config) needs { marrow.Save } {
+    marrow.Save.cfg_set("unstackablesOnly", bool_str(cfg.unstackables_only))
+    marrow.Save.cfg_set("disableShulkers", bool_str(cfg.disable_shulkers))
+    marrow.Save.cfg_set("playSound", bool_str(cfg.play_sound))
+    marrow.Save.cfg_set("requireArmorTrinketToOpen", bool_str(cfg.require_armor_trinket_to_open))
+    marrow.Save.cfg_set("allowBackpacksInChestplate", bool_str(cfg.allow_backpacks_in_chestplate))
+    marrow.Save.cfg_set("enableTrinketCompatibility", bool_str(cfg.enable_trinket_compatibility))
+    marrow.Save.cfg_set("spillArmorBackpacksOnDeath", bool_str(cfg.spill_armor_backpacks_on_death))
+    marrow.Save.cfg_set("spillMainBackpacksOnDeath", bool_str(cfg.spill_main_backpacks_on_death))
+    marrow.Save.cfg_set("trinketRendering", bool_str(cfg.trinket_rendering))
+    marrow.Save.cfg_set("blacklist", config_blacklist_csv(cfg))
+    marrow.Save.cfg_set("guiTitleColor", cfg.gui_title_color)
+
+    let i: u64 = 0u64
+    while i < cfg.backpacks.len() && i < TIER_COUNT {
+        let nm: str = cfg.backpacks[i].name.clone()
+        let w: u8 = cfg.backpacks[i].row_width
+        let h: u8 = cfg.backpacks[i].num_rows
+        marrow.Save.cfg_set("backpacks.$nm.rowWidth", "$w")
+        marrow.Save.cfg_set("backpacks.$nm.numberOfRows", "$h")
+        marrow.Save.cfg_set("backpacks.$nm.openSound", cfg.backpacks[i].open_sound)
+        i += 1u64
+    }
+}
+
+/// Applies server-authoritative gameplay options from `srv` onto `client_cfg`,
+/// keeping client-local visual/audio preferences (`play_sound`, `trinket_rendering`, `gui_title_color`).
+pub fn config_apply_server_sync(mut client_cfg: Config, srv: Config) {
+    client_cfg.unstackables_only = srv.unstackables_only
+    client_cfg.disable_shulkers = srv.disable_shulkers
+    client_cfg.require_armor_trinket_to_open = srv.require_armor_trinket_to_open
+    client_cfg.allow_backpacks_in_chestplate = srv.allow_backpacks_in_chestplate
+    client_cfg.enable_trinket_compatibility = srv.enable_trinket_compatibility
+    client_cfg.spill_armor_backpacks_on_death = srv.spill_armor_backpacks_on_death
+    client_cfg.spill_main_backpacks_on_death = srv.spill_main_backpacks_on_death
+    client_cfg.blacklist.clear()
+    client_cfg.blacklist_hashes.clear()
+    let i: u64 = 0u64
+    while i < srv.blacklist_hashes.len() && i < MAX_BLACKLIST_ENTRIES {
+        client_cfg.blacklist_hashes.push(srv.blacklist_hashes[i])
+        if i < srv.blacklist.len() {
+            client_cfg.blacklist.push(srv.blacklist[i].clone())
+        }
+        i += 1u64
+    }
+    let t: u64 = 0u64
+    while t < client_cfg.backpacks.len() && t < srv.backpacks.len() {
+        client_cfg.backpacks[t].row_width = srv.backpacks[t].row_width
+        client_cfg.backpacks[t].num_rows = srv.backpacks[t].num_rows
+        client_cfg.backpacks[t].open_sound_hash = srv.backpacks[t].open_sound_hash
+        t += 1u64
+    }
+}

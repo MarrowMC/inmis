@@ -1,0 +1,541 @@
+namespace inmis
+
+// Native Minecraft-style `BackpackScreen` built on `kit_vanilla` classic
+// `#C6C6C6` light-stone 9-slice bevels and `marrow.Ui.slot_ex`.
+// Integer-pixel snapped, zero rounded corners, zero Mojang-derived bundled
+// GUI textures, session-only state (never persisted).
+
+priv const SCR_BACKDROP: u32 = 0x0000_0090u32
+priv const SCR_INVALID_VEIL: u32 = 0x0000_0060u32
+priv const SCR_OVERFLOW_VEIL: u32 = 0x5522_0048u32
+priv const SCR_LOCK_VEIL: u32 = 0x261B_0655u32
+priv const SCR_LOCK_RIM: u32 = 0xD9A4_3BFFu32
+priv const SCR_LOCK_RIM_DARK: u32 = 0x6E4E_12FFu32
+priv const SCR_LOCK_OUTLINE: u32 = 0x1410_08FFu32
+priv const SCR_LOCK_GOLD: u32 = 0xF0C2_4EFFu32
+priv const SCR_LOCK_SHACKLE: u32 = 0xC8C8_D0FFu32
+
+/// Maximum cached `meta_hash -> client_meta_id` entries per open session.
+pub const MAX_CLIENT_META_CACHE: u64 = 512u64
+
+/// Maximum cached `item_hash -> "ns:path"` entries loaded from `minecraft:item`.
+pub const MAX_REGISTRY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Cached `minecraft:item` `xxh64 -> "ns:path"` map for populating `ItemView.id` (JEI/hover interop).
+pub struct ItemIdCache {
+    /// Whether `Data.registry_ids("minecraft:item")` has been loaded.
+    pub loaded: bool
+    /// Map from `xxh64("ns:path", 0)` to `"ns:path"`.
+    pub by_hash: Map<u64, str>
+}
+
+/// Creates an empty `ItemIdCache`.
+pub fn item_id_cache_new() -> ItemIdCache {
+    ItemIdCache { loaded: false, by_hash: Map.new<u64, str>() }
+}
+
+/// Lazily populates `cache` from `marrow.Data.registry_ids("minecraft:item")`.
+pub fn item_id_cache_refresh(mut cache: ItemIdCache) needs { marrow.Data } {
+    let reg_h: u64 = prim.id_hash_full("minecraft:item")
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(reg_h, mut probe)
+    if total <= 0i64 || total.to_u64() > MAX_REGISTRY_BYTES {
+        return
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(reg_h, mut buf.view_of_mut())
+    if got != total {
+        return
+    }
+    let .Ok { value: text } = (try std.text.from_utf8_slice(buf.view_of())) else {
+        return
+    }
+    cache.by_hash = Map.new<u64, str>()
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let id: str = lines[i].trim()
+        if !id.is_empty() {
+            let h: u64 = prim.id_hash_full(id)
+            let _ = cache.by_hash.insert(h, move id)
+        }
+        i += 1u64
+    }
+    cache.loaded = cache.by_hash.len() > 0u64
+}
+
+/// Looks up `"ns:path"` for `item_hash`, returning `""` if unknown.
+pub fn item_id_cache_get(cache: ItemIdCache, item_hash: u64) -> str {
+    if item_hash == 0u64 {
+        return ""
+    }
+    cache.by_hash.get_cloned(item_hash) ?? ""
+}
+
+/// Session-only client state for `BackpackScreen` (never persisted to disk).
+pub struct ClientBackpackScreen {
+    /// Whether a `BackpackScreen` session is active.
+    pub open: bool
+    /// Whether the host has reported `gui_screen_id() == BACKPACK_SCREEN_ID` for this session.
+    pub host_seen_open: bool
+    /// Grace ticks waiting for `MarrowScreen` to become active after `OpenSession`.
+    pub open_grace_ticks: u8
+    /// Authoritative `screen_rev` from `OpenSession`.
+    pub screen_rev: u32
+    /// Last applied `SyncSlots.state_seq`.
+    pub state_seq: u32
+    /// Built-in tier index (`0..8`).
+    pub tier_idx: u8
+    /// Columns per row.
+    pub row_width: u8
+    /// Displayed rows.
+    pub num_rows: u8
+    /// Configured writable capacity (`row_width * cfg_rows`).
+    pub cfg_cap: u16
+    /// Tracked open-backpack location (used to lock and highlight its slot).
+    pub loc: BagLocation
+    /// Open backpack item ID hash.
+    pub bag_item_hash: u64
+    /// Custom title (empty when using localized `item.inmis.<tier>_backpack`).
+    pub custom_title: str
+    /// Server-synced backpack slots (`MAX_BAG_SLOTS` dense).
+    pub bag: Vec<WireStack>
+    /// Server-synced player inventory slots (`PLAYER_INV_SLOTS` dense).
+    pub inv: Vec<WireStack>
+    /// Server-synced cursor-carried stack.
+    pub carried: WireStack
+    /// Client-interned `meta_id` lookup keyed by `WireStack.meta_hash`.
+    pub meta_cache: Vec<(u64, u32)>
+    /// Vertical scroll offset in GUI pixels (only used when `layout.has_scrollbar`).
+    pub scroll_px: f32
+    /// Previous frame mouse button mask (for edge-triggered outside-panel drop).
+    pub prev_mouse_buttons: u32
+    /// Previous frame `F` key state (for offhand swap on hovered slot).
+    pub prev_f_down: bool
+    /// Previous frame `Q` key state (fallback when `slot_ex` does not emit `Drop`).
+    pub prev_q_down: bool
+    /// Previous frame `1..9` key states (fallback when `slot_ex` does not emit `HotbarSwap`).
+    pub prev_num_mask: u16
+    /// Outgoing C2S packets queued during `on_hud_2d` (flushed immediately).
+    pub outbox: Vec<C2sPacket>
+}
+
+/// Constructs a closed `ClientBackpackScreen`.
+pub fn client_backpack_screen_new() -> ClientBackpackScreen {
+    ClientBackpackScreen {
+        open: false
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        screen_rev: 0u32
+        state_seq: 0u32
+        tier_idx: 1u8
+        row_width: 9u8
+        num_rows: 1u8
+        cfg_cap: 9u16
+        loc: .PlayerSlot { slot: 0u16 }
+        bag_item_hash: 0u64
+        custom_title: ""
+        bag: Vec.filled<WireStack>(MAX_BAG_SLOTS, wire_stack_empty())
+        inv: Vec.filled<WireStack>(PLAYER_INV_SLOTS, wire_stack_empty())
+        carried: wire_stack_empty()
+        meta_cache: Vec.new<(u64, u32)>()
+        scroll_px: 0.0f32
+        prev_mouse_buttons: 0u32
+        prev_f_down: false
+        prev_q_down: false
+        prev_num_mask: 0u16
+        outbox: Vec.new<C2sPacket>()
+    }
+}
+
+/// Clears all transient `BackpackScreen` state (called on close, `on_world_load`, and `on_shutdown`).
+pub fn client_backpack_screen_reset(mut s: ClientBackpackScreen) {
+    s.open = false
+    s.host_seen_open = false
+    s.open_grace_ticks = 0u8
+    s.screen_rev = 0u32
+    s.state_seq = 0u32
+    s.custom_title = ""
+    let i: u64 = 0u64
+    while i < s.bag.len() {
+        s.bag[i] = wire_stack_empty()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s.inv.len() {
+        s.inv[j] = wire_stack_empty()
+        j += 1u64
+    }
+    s.carried = wire_stack_empty()
+    s.meta_cache.clear()
+    s.scroll_px = 0.0f32
+    s.prev_mouse_buttons = 0u32
+    s.prev_f_down = false
+    s.prev_q_down = false
+    s.prev_num_mask = 0u16
+    s.outbox.clear()
+}
+
+/// Records a client-interned `meta_id` for `meta_hash`.
+pub fn client_meta_cache_put(mut s: ClientBackpackScreen, meta_hash: u64, client_meta_id: u32) {
+    if meta_hash == 0u64 || client_meta_id == META_ID_INVALID {
+        return
+    }
+    let i: u64 = 0u64
+    while i < s.meta_cache.len() {
+        let (h, _): (u64, u32) = s.meta_cache[i]
+        if h == meta_hash {
+            s.meta_cache[i] = (meta_hash, client_meta_id)
+            return
+        }
+        i += 1u64
+    }
+    if s.meta_cache.len() >= MAX_CLIENT_META_CACHE {
+        s.meta_cache[0u64] = (meta_hash, client_meta_id)
+        return
+    }
+    s.meta_cache.push((meta_hash, client_meta_id))
+}
+
+/// Resolves the best client-side `meta_id` for rendering/tooltips of `w`.
+@budget(max_heap_allocs: 0)
+pub fn client_resolve_meta_id(s: ClientBackpackScreen, w: WireStack) -> u32 {
+    if w.meta_hash != 0u64 {
+        let i: u64 = 0u64
+        while i < s.meta_cache.len() {
+            let (h, mid): (u64, u32) = s.meta_cache[i]
+            if h == w.meta_hash {
+                return mid
+            }
+            i += 1u64
+        }
+    }
+    if w.meta_id == META_ID_INVALID { 0u32 } else { w.meta_id }
+}
+
+/// Draws a flat, zero-radius solid rectangle in logical GUI pixels.
+pub fn ui_fill_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: rgba
+        rgba1: rgba
+        radius_px: 0u8
+        border_half_px: 0u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: 0u8
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_in_rect(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    r.w > 0.0f32 && r.h > 0.0f32 && mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+/// Draws a crisp pixel-art active/locked frame and 5x6 padlock badge on the open backpack slot.
+priv fn draw_locked_slot_overlay(sr: marrow.Rect) needs { marrow.Ui } {
+    let x: f32 = sr.x
+    let y: f32 = sr.y
+    // Subtle warm-dark tint inside the 16x16 slot cell so the backpack stays clearly readable.
+    ui_fill_rect(marrow.rect(x + 1.0f32, y + 1.0f32, 16.0f32, 16.0f32), SCR_LOCK_VEIL)
+    // Crisp 1px beveled gold frame around the 18x18 slot.
+    ui_fill_rect(marrow.rect(x, y, 18.0f32, 1.0f32), SCR_LOCK_RIM)
+    ui_fill_rect(marrow.rect(x, y, 1.0f32, 18.0f32), SCR_LOCK_RIM)
+    ui_fill_rect(marrow.rect(x, y + 17.0f32, 18.0f32, 1.0f32), SCR_LOCK_RIM_DARK)
+    ui_fill_rect(marrow.rect(x + 17.0f32, y, 1.0f32, 18.0f32), SCR_LOCK_RIM_DARK)
+    // Tiny 5x6 pixel-art padlock in the bottom-right corner of the 16x16 cell.
+    let lx: f32 = x + 12.0f32
+    let ly: f32 = y + 11.0f32
+    // Shackle (3x2 arch with 1px hole).
+    ui_fill_rect(marrow.rect(lx + 1.0f32, ly, 3.0f32, 1.0f32), SCR_LOCK_SHACKLE)
+    ui_fill_rect(marrow.rect(lx + 1.0f32, ly + 1.0f32, 1.0f32, 1.0f32), SCR_LOCK_SHACKLE)
+    ui_fill_rect(marrow.rect(lx + 3.0f32, ly + 1.0f32, 1.0f32, 1.0f32), SCR_LOCK_SHACKLE)
+    // Lock body (5x4 outlined gold block with 1px keyhole).
+    ui_fill_rect(marrow.rect(lx, ly + 2.0f32, 5.0f32, 4.0f32), SCR_LOCK_OUTLINE)
+    ui_fill_rect(marrow.rect(lx + 1.0f32, ly + 3.0f32, 3.0f32, 2.0f32), SCR_LOCK_GOLD)
+    ui_fill_rect(marrow.rect(lx + 2.0f32, ly + 3.0f32, 1.0f32, 1.0f32), SCR_LOCK_OUTLINE)
+}
+
+/// Builds a `marrow.ItemView` for `w` using the cached `ns:path` and client-interned `meta_id`.
+pub fn make_wire_item_view(cache: ItemIdCache, s: ClientBackpackScreen, w: WireStack) -> marrow.ItemView {
+    if wire_stack_is_empty(w) {
+        return marrow.item_view_empty()
+    }
+    let mid: u32 = client_resolve_meta_id(s, w)
+    let id: str = item_id_cache_get(cache, w.item_hash)
+    let icon_key: u64 = marrow.stack_handle_icon_key(make_stack_handle(w.item_hash, w.count, mid))
+    marrow.ItemView {
+        id: move id
+        nbt_hash: if w.meta_hash != 0u64 { w.meta_hash } else { mid.to_u64() }
+        count: w.count
+        max_damage: w.max_damage
+        damage: w.damage
+        cooldown01: 0.0f32
+        glint: (w.flags & BAG_STACK_FLAG_GLINT) != 0u16
+        is_fluid: false
+        key: icon_key
+        count_i64: w.count.to_i64()
+    }
+}
+
+/// Maps a `marrow.SlotAction` emitted by `Ui.slot_ex` into a server-validated `ClickKind`.
+pub fn click_kind_from_slot_action(act: marrow.SlotAction) -> Option<ClickKind> {
+    match act {
+        .None => .None,
+        .PickupAll => .Some(.Left),
+        .PlaceAll => .Some(.Left),
+        .PickupHalf => .Some(.Right),
+        .PlaceOne => .Some(.Right),
+        .QuickMove => .Some(.ShiftClick),
+        .HotbarSwap { bar_slot } => if bar_slot <= 8u8 { .Some(.HotbarSwap { bar: bar_slot }) } else { .None },
+        .Drop { full_stack } => if full_stack { .Some(.DropAll) } else { .Some(.DropOne) },
+        .Clone => .Some(.Clone),
+        .PickupAllMatching => .Some(.PickupAllMatching),
+        .QuickCraft { .. } => .None,
+    }
+}
+
+/// Renders one frame of `BackpackScreen` and pushes any user-triggered `C2sPacket`s into `s.outbox`.
+pub fn render_backpack_screen(
+    mut s: ClientBackpackScreen,
+    cfg: Config,
+    hashes: CachedHashes,
+    cache: ItemIdCache,
+) needs { marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Assets } {
+    let (vp_w, vp_h): (f32, f32) = marrow.Ui.viewport()
+    if !(vp_w > 0.0f32) || !(vp_h > 0.0f32) {
+        return
+    }
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let buttons: u32 = marrow.Input.mouse_buttons()
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+
+    // Full-viewport translucent backdrop (captures mouse so clicks never hit the 3D world).
+    let vp_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vp_w, vp_h)
+    ui_fill_rect(vp_r, SCR_BACKDROP)
+    marrow.Ui.capture_mouse()
+
+    let lay: BackpackLayout = compute_backpack_layout(s.row_width, s.num_rows, vp_w, vp_h)
+    let panel_r: marrow.Rect = layout_panel_rect(lay)
+
+    // Publish carried stack metadata for Mouse Tweaks / ClientSort and JEI exclusion rect.
+    let carried_iv: marrow.ItemView = make_wire_item_view(cache, s, s.carried)
+    marrow.Ui.set_screen_menu_meta(0u32, marrow.item_view_clone(carried_iv))
+    marrow.Ui.r#region("inmis.backpack.panel", panel_r, true)
+
+    // Classic #C6C6C6 9-slice stepped bevel panel (title drawn separately to honor `guiTitleColor`).
+    kit_vanilla.container_panel_sdk(th, "inmis.backpack.bg", "", panel_r)
+
+    // Titles (crisp flat ink, no drop shadow, matching upstream `BackpackHandledScreen.drawForeground`).
+    let bt: BuiltinTier = builtin_tier(s.tier_idx.to_u64())
+    let title: str = if !s.custom_title.is_empty() {
+        s.custom_title.clone()
+    } else {
+        i18n_get(bt.lang_key, bt.fallback_name)
+    }
+    let inv_title: str = i18n_get("container.inventory", "Inventory")
+    let title_rgba: u32 = cfg.gui_title_rgba
+    kit_vanilla.mc_label_styled_sdk("inmis.backpack.title", title, lay.title_x.to_f32(), lay.title_y.to_f32(), 1.0f32, title_rgba, false)
+    kit_vanilla.mc_label_styled_sdk("inmis.backpack.inv_title", inv_title, lay.inv_title_x.to_f32(), lay.inv_title_y.to_f32(), 1.0f32, title_rgba, false)
+
+    // Optional vertical scrollbar when a custom-sized tier exceeds viewport height.
+    let first_row: i32 = 0i32
+    if lay.has_scrollbar {
+        let view_h: f32 = (lay.visible_rows * UI_SLOT_PX).to_f32()
+        let content_h: f32 = (lay.total_rows * UI_SLOT_PX).to_f32()
+        let max_scroll: f32 = content_h - view_h
+        let wheel: f32 = marrow.Input.scroll_delta()
+        if wheel != 0.0f32 && pt_in_rect(mx, my, panel_r) {
+            s.scroll_px = s.scroll_px - wheel * 18.0f32
+            if s.scroll_px < 0.0f32 { s.scroll_px = 0.0f32 }
+            if s.scroll_px > max_scroll { s.scroll_px = max_scroll }
+        }
+        let track_r: marrow.Rect = marrow.rect(lay.scroll_x.to_f32(), lay.scroll_y.to_f32(), UI_SCROLLBAR_W.to_f32(), lay.scroll_h.to_f32())
+        s.scroll_px = kit_vanilla.mc_scrollbar_sdk(th, "inmis.backpack.scroll", track_r, view_h, content_h, s.scroll_px)
+        let r_off: i32 = std.f32.floor((s.scroll_px + 9.0f32) / 18.0f32).to_i32()
+        let max_r: i32 = lay.total_rows - lay.visible_rows
+        first_row = if r_off < 0i32 { 0i32 } else if r_off > max_r { max_r } else { r_off }
+    } else {
+        s.scroll_px = 0.0f32
+    }
+
+    let carrying: bool = !wire_stack_is_empty(s.carried)
+    let carried_allowed_in_bag: bool = !carrying || can_insert_fields_into_bag(
+        cfg, hashes, s.carried.item_hash, s.carried.count, s.carried.max_stack, s.carried.flags,
+    )
+
+    let hovered_target: Option<SlotTarget> = .None
+    let hovered_stack: WireStack = wire_stack_empty()
+    let hovered_locked: bool = false
+    let emitted_slot_action: bool = false
+
+    // 1. Backpack slots (row_width x visible_rows).
+    let vr: i32 = 0i32
+    while vr < lay.visible_rows {
+        let row: i32 = first_row + vr
+        let col: i32 = 0i32
+        while col < lay.row_width {
+            let idx_i: i32 = row * lay.row_width + col
+            let idx: u64 = idx_i.to_u64()
+            if idx < MAX_BAG_SLOTS {
+                let sr: marrow.Rect = layout_bag_slot_rect(lay, col, vr)
+                let ws: WireStack = s.bag[idx]
+                let iv: marrow.ItemView = make_wire_item_view(cache, s, ws)
+                let is_overflow: bool = idx >= s.cfg_cap.to_u64()
+                let sflags: u8 = if is_overflow { marrow.SLOT_FLAG_OUTPUT } else { 0u8 }
+                let sid: str = "inmis.bag.$idx"
+                let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, sid, iv, sflags, sr)
+                if is_overflow {
+                    ui_fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), SCR_OVERFLOW_VEIL)
+                } else if carrying && !carried_allowed_in_bag {
+                    ui_fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), SCR_INVALID_VEIL)
+                }
+                let tgt: SlotTarget = .Bag { index: idx.to_u16() }
+                if pt_in_rect(mx, my, sr) {
+                    hovered_target = .Some(tgt)
+                    hovered_stack = ws
+                    hovered_locked = false
+                }
+                if click_kind_from_slot_action(act) is .Some(ck) {
+                    emitted_slot_action = true
+                    s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: tgt, kind: move ck })
+                }
+            }
+            col += 1i32
+        }
+        vr += 1i32
+    }
+
+    // 2. Player inventory (3x9 main slots 9..35, then 1x9 hotbar slots 0..8).
+    let pr: i32 = 0i32
+    while pr < 4i32 {
+        let pc: i32 = 0i32
+        while pc < 9i32 {
+            let slot_u16: u16 = if pr == 3i32 { pc.to_u16() } else { (pc + pr * 9i32 + 9i32).to_u16() }
+            let sr: marrow.Rect = layout_player_slot_rect(lay, pc, pr)
+            let ws: WireStack = s.inv[slot_u16.to_u64()]
+            let locked: bool = is_player_slot_locked(s.loc, slot_u16)
+            let sflags: u8 = if locked {
+                marrow.SLOT_FLAG_PLAYER_INV | marrow.SLOT_FLAG_IGNORED | marrow.SLOT_FLAG_READ_ONLY
+            } else {
+                marrow.SLOT_FLAG_PLAYER_INV
+            }
+            let iv: marrow.ItemView = make_wire_item_view(cache, s, ws)
+            let sid: str = "inmis.inv.$slot_u16"
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, sid, iv, sflags, sr)
+            if locked {
+                draw_locked_slot_overlay(sr)
+            }
+            let tgt: SlotTarget = .Player { slot: slot_u16 }
+            if pt_in_rect(mx, my, sr) {
+                hovered_target = .Some(tgt)
+                hovered_stack = ws
+                hovered_locked = locked
+            }
+            if !locked {
+                if click_kind_from_slot_action(act) is .Some(ck) {
+                    emitted_slot_action = true
+                    s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: tgt, kind: move ck })
+                }
+            }
+            pc += 1i32
+        }
+        pr += 1i32
+    }
+
+    // 3. Keyboard slot shortcuts (`F` offhand swap, plus `Q`/`Ctrl+Q` and `1..9` if not already emitted by `slot_ex`).
+    let f_down: bool = marrow.Input.key_down(marrow.KEY_F) || marrow.Input.key_just_pressed(marrow.KEY_F)
+    let f_edge: bool = f_down && !s.prev_f_down
+    s.prev_f_down = f_down
+
+    let q_down: bool = marrow.Input.key_down(marrow.KEY_Q) || marrow.Input.key_just_pressed(marrow.KEY_Q)
+    let q_edge: bool = q_down && !s.prev_q_down
+    s.prev_q_down = q_down
+
+    let num_mask: u16 = 0u16
+    let pressed_bar: i32 = -1i32
+    let ni: u32 = 0u32
+    while ni < 9u32 {
+        let kc: u32 = marrow.KEY_1 + ni
+        let nd: bool = marrow.Input.key_down(kc) || marrow.Input.key_just_pressed(kc)
+        let bit: u16 = 1u16 << ni.to_u16()
+        if nd {
+            num_mask = num_mask | bit
+            if (s.prev_num_mask & bit) == 0u16 && pressed_bar < 0i32 {
+                pressed_bar = ni.to_i32()
+            }
+        }
+        ni += 1u32
+    }
+    s.prev_num_mask = num_mask
+
+    if !emitted_slot_action && !hovered_locked {
+        if hovered_target is .Some(ht) {
+            if f_edge {
+                s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: ht, kind: .OffhandSwap })
+            } else if q_edge {
+                let mods: u8 = marrow.Input.mods_mask()
+                let ctrl: bool = (mods & marrow.MOD_CTRL) != 0u8
+                    || marrow.Input.key_down(marrow.KEY_LEFT_CONTROL)
+                    || marrow.Input.key_down(marrow.KEY_RIGHT_CONTROL)
+                let dk: ClickKind = if ctrl { .DropAll } else { .DropOne }
+                s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: ht, kind: move dk })
+            } else if pressed_bar >= 0i32 {
+                let bar: u8 = pressed_bar.to_u8()
+                if !is_player_slot_locked(s.loc, bar.to_u16()) {
+                    s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: ht, kind: .HotbarSwap { bar: bar } })
+                }
+            }
+        }
+    }
+
+    // 4. Backdrop click outside the panel drops the carried stack (LMB = all, RMB = 1).
+    let lmb_edge: bool = (buttons & 1u32) != 0u32 && (s.prev_mouse_buttons & 1u32) == 0u32
+    let rmb_edge: bool = (buttons & 2u32) != 0u32 && (s.prev_mouse_buttons & 2u32) == 0u32
+    s.prev_mouse_buttons = buttons
+    if carrying && !pt_in_rect(mx, my, panel_r) {
+        if lmb_edge {
+            s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: .Outside, kind: .Left })
+        } else if rmb_edge {
+            s.outbox.push(.SlotClick { screen_rev: s.screen_rev, target: .Outside, kind: .Right })
+        }
+    }
+
+    // 5. Carried cursor item (on Drag layer) or hovered item tooltip (when cursor is empty).
+    if carrying {
+        marrow.Ui.push_layer(.Drag)
+        marrow.Ui.item(
+            "inmis.carried",
+            carried_iv,
+            marrow.rect(std.f32.floor(mx - 8.0f32), std.f32.floor(my - 8.0f32), 16.0f32, 16.0f32),
+        )
+        marrow.Ui.pop_layer()
+    } else if !wire_stack_is_empty(hovered_stack) {
+        let hmid: u32 = client_resolve_meta_id(s, hovered_stack)
+        let extra: Vec<str> = Vec.new<str>()
+        if tier_index_for_hash(hashes, hovered_stack.item_hash) is .Some(htidx) {
+            let hbt: BuiltinTier = builtin_tier(htidx.to_u64())
+            let hcap: u16 = config_tier_capacity(cfg, htidx)
+            let parsed: Option<BagData> = read_bag_data_from_meta(hmid, hashes.comp_backpack)
+            extra = build_backpack_summary_lines(parsed, hcap, hbt.fire_immune, hovered_locked, true)
+        } else if hovered_stack.item_hash == hashes.ender_pouch {
+            let ep: str = i18n_get("tooltip.inmis.ender_pouch", "Opens your Ender Chest")
+            extra.push("§7$ep")
+        }
+        let mod_tag: str = if is_backpack_hash(hashes, hovered_stack.item_hash) || hovered_stack.item_hash == hashes.ender_pouch {
+            "Inmis"
+        } else {
+            ""
+        }
+        let _drew: bool = kit_vanilla.mc_item_tooltip_sdk(
+            "inmis.hover_tip",
+            hovered_stack.item_hash,
+            hmid,
+            extra.view_of(),
+            mod_tag,
+        )
+    }
+}

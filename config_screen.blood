@@ -1,0 +1,285 @@
+namespace inmis
+
+// Native Minecraft-style in-game configuration screen (`/inmis config`) built
+// on `kit_vanilla` classic 9-slice bevels, fused top tabs (`General` / `Tiers`),
+// a single recessed list well, square beveled toggles, integer-pixel steppers,
+// and two-step Escape (blur focused text field first, then close).
+
+priv const CFG_W: f32 = 316.0f32
+priv const CFG_H: f32 = 224.0f32
+priv const CFG_TAB_H: f32 = 20.0f32
+priv const CFG_PAD: f32 = 10.0f32
+priv const CFG_ROW_H: f32 = 19.0f32
+priv const CFG_BACKDROP: u32 = 0x0000_0099u32
+priv const CFG_WELL_BG: u32 = 0xB4B4_B4FFu32
+priv const CFG_ROW_ALT: u32 = 0x0000_000Eu32
+priv const CFG_BAD_BORDER: u32 = 0xCC33_33FFu32
+priv const CFG_INK: u32 = 0x2020_20FFu32
+priv const CFG_INK_DIM: u32 = 0x3636_36FFu32
+priv const CFG_OUTLINE: u32 = 0x1010_14FFu32
+
+/// Action returned by `render_config_screen`.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Stay open.
+    None
+    /// Save draft and close.
+    SaveAndClose
+    /// Discard draft and close.
+    Cancel
+}
+
+/// Session-only client state for `/inmis config` (never persisted).
+pub struct ConfigScreenState {
+    /// Whether the config screen is open.
+    pub open: bool
+    /// Whether the host has confirmed `CONFIG_SCREEN_ID` open.
+    pub host_seen_open: bool
+    /// Grace ticks awaiting host open acknowledgement.
+    pub open_grace_ticks: u8
+    /// Active tab (`0` = General, `1` = Tiers).
+    pub tab: u32
+    /// Editable draft configuration.
+    pub draft: Config
+    /// Raw text in the `guiTitleColor` input box.
+    pub color_text: str
+    /// Whether `color_text` currently parses to a valid RGB color.
+    pub color_valid: bool
+    /// Raw comma-separated text in the `blacklist` input box.
+    pub blacklist_text: str
+    /// Whether any text box currently holds focus (for two-step Escape).
+    pub any_text_focused: bool
+    /// Scroll offset for the General tab list well.
+    pub scroll_general: f32
+}
+
+/// Constructs a closed `ConfigScreenState`.
+pub fn config_screen_new(cfg: Config) -> ConfigScreenState {
+    let ct: str = cfg.gui_title_color.clone()
+    let bt: str = config_blacklist_csv(cfg)
+    ConfigScreenState {
+        open: false
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        tab: 0u32
+        draft: config_clone(cfg)
+        color_text: move ct
+        color_valid: true
+        blacklist_text: move bt
+        any_text_focused: false
+        scroll_general: 0.0f32
+    }
+}
+
+/// Opens/initializes `cs` with a fresh copy of `cfg`.
+pub fn config_screen_begin(mut cs: ConfigScreenState, cfg: Config) {
+    cs.open = true
+    cs.host_seen_open = false
+    cs.open_grace_ticks = 10u8
+    cs.tab = 0u32
+    cs.color_text = cfg.gui_title_color.clone()
+    cs.color_valid = parse_gui_title_color(cs.color_text).is_some()
+    cs.blacklist_text = config_blacklist_csv(cfg)
+    cs.draft = config_clone(cfg)
+    cs.any_text_focused = false
+    cs.scroll_general = 0.0f32
+}
+
+/// Resets `cs` to closed without saving.
+pub fn config_screen_reset(mut cs: ConfigScreenState) {
+    cs.open = false
+    cs.host_seen_open = false
+    cs.open_grace_ticks = 0u8
+    cs.any_text_focused = false
+    cs.scroll_general = 0.0f32
+}
+
+/// Renders one frame of the native Inmis config screen.
+pub fn render_config_screen(mut cs: ConfigScreenState) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let (vp_w, vp_h): (f32, f32) = marrow.Ui.viewport()
+    if !(vp_w > 0.0f32) || !(vp_h > 0.0f32) {
+        return .None
+    }
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    ui_fill_rect(marrow.rect(0.0f32, 0.0f32, vp_w, vp_h), CFG_BACKDROP)
+    marrow.Ui.capture_mouse()
+
+    let pw: f32 = if vp_w - 12.0f32 < CFG_W { std.f32.floor(vp_w - 12.0f32) } else { CFG_W }
+    let ph: f32 = if vp_h - 32.0f32 < CFG_H { std.f32.floor(vp_h - 32.0f32) } else { CFG_H }
+    let px: f32 = std.f32.floor((vp_w - pw) * 0.5f32)
+    let py: f32 = std.f32.floor((vp_h - ph + CFG_TAB_H) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.rect(px, py, pw, ph)
+    let tabs_r: marrow.Rect = marrow.rect(px + 6.0f32, py - CFG_TAB_H + 3.0f32, 160.0f32, CFG_TAB_H)
+
+    marrow.Ui.r#region("inmis.cfg.panel", panel_r, true)
+    marrow.Ui.r#region("inmis.cfg.tabs", tabs_r, true)
+
+    let title: str = i18n_get("ui.inmis.config.title", "Inmis Config")
+    kit_vanilla.container_panel_sdk(th, "inmis.cfg.bg", title, panel_r)
+
+    let t_gen: str = i18n_get("ui.inmis.config.tab.general", "General")
+    let t_tier: str = i18n_get("ui.inmis.config.tab.tiers", "Tiers")
+    let tab_labels: [str; 2] = [t_gen, t_tier]
+    cs.tab = kit_vanilla.mc_tabs_sdk(th, "inmis.cfg.tab", tab_labels, cs.tab, tabs_r)
+
+    let well_outer: marrow.Rect = marrow.rect(px + CFG_PAD, py + 22.0f32, pw - CFG_PAD * 2.0f32, ph - 56.0f32)
+    let well: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "inmis.cfg.well", well_outer)
+    ui_fill_rect(well, CFG_WELL_BG)
+    cs.any_text_focused = false
+
+    if cs.tab == 0u32 {
+        // 9 boolean toggles + 2 text fields (guiTitleColor, blacklist) = 11 rows.
+        let content_h: f32 = 11.0f32 * CFG_ROW_H + 6.0f32
+        let need_sb: bool = content_h > well.h
+        let sb_w: f32 = if need_sb { 12.0f32 } else { 0.0f32 }
+        let row_w: f32 = well.w - sb_w - (if need_sb { 4.0f32 } else { 0.0f32 })
+        if need_sb {
+            let max_s: f32 = content_h - well.h
+            let wh: f32 = marrow.Input.scroll_delta()
+            if wh != 0.0f32 {
+                cs.scroll_general = cs.scroll_general - wh * 14.0f32
+                if cs.scroll_general < 0.0f32 { cs.scroll_general = 0.0f32 }
+                if cs.scroll_general > max_s { cs.scroll_general = max_s }
+            }
+            let tr: marrow.Rect = marrow.rect(well.x + well.w - sb_w, well.y, sb_w, well.h)
+            cs.scroll_general = kit_vanilla.mc_scrollbar_sdk(th, "inmis.cfg.sb", tr, well.h, content_h, cs.scroll_general)
+        } else {
+            cs.scroll_general = 0.0f32
+        }
+
+        let clip_r: marrow.Rect = marrow.rect(well.x, well.y, row_w, well.h)
+        marrow.Ui.push_clip(clip_r)
+        let y0: f32 = std.f32.floor(well.y + 2.0f32 - cs.scroll_general)
+        let rx: f32 = well.x + 4.0f32
+        let rw: f32 = row_w - 8.0f32
+
+        let ri: u32 = 0u32
+        while ri < 11u32 {
+            if (ri % 2u32) == 1u32 {
+                ui_fill_rect(marrow.rect(well.x, y0 + ri.to_f32() * CFG_ROW_H, row_w, CFG_ROW_H), CFG_ROW_ALT)
+            }
+            ri += 1u32
+        }
+
+        cs.draft.disable_shulkers = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.shulkers", "Disable Shulker Boxes", cs.draft.disable_shulkers, marrow.rect(rx, y0 + 0.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.unstackables_only = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.unstack", "Unstackables Only", cs.draft.unstackables_only, marrow.rect(rx, y0 + 1.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.play_sound = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.sound", "Play Open Sound", cs.draft.play_sound, marrow.rect(rx, y0 + 2.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.require_armor_trinket_to_open = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.req_wear", "Require Equipped to Open", cs.draft.require_armor_trinket_to_open, marrow.rect(rx, y0 + 3.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.allow_backpacks_in_chestplate = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.chest", "Allow in Chestplate Slot", cs.draft.allow_backpacks_in_chestplate, marrow.rect(rx, y0 + 4.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.enable_trinket_compatibility = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.acc", "Accessories Back Slot", cs.draft.enable_trinket_compatibility, marrow.rect(rx, y0 + 5.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.spill_armor_backpacks_on_death = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.spill_a", "Spill Worn Bags on Death", cs.draft.spill_armor_backpacks_on_death, marrow.rect(rx, y0 + 6.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.spill_main_backpacks_on_death = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.spill_m", "Spill Inventory Bags on Death", cs.draft.spill_main_backpacks_on_death, marrow.rect(rx, y0 + 7.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+        cs.draft.trinket_rendering = kit_vanilla.mc_toggle_sdk(th, "inmis.cfg.render", "Render Worn Accessory Bag", cs.draft.trinket_rendering, marrow.rect(rx, y0 + 8.0f32 * CFG_ROW_H, rw, CFG_ROW_H))
+
+        // Row 9: guiTitleColor + live color swatch.
+        let cy: f32 = y0 + 9.0f32 * CFG_ROW_H
+        kit_vanilla.mc_label_styled_sdk("inmis.cfg.col_lbl", "GUI Title Color", rx, cy + 5.0f32, 1.0f32, CFG_INK, false)
+        let box_w: f32 = 76.0f32
+        let col_r: marrow.Rect = marrow.rect(rx + rw - box_w, cy + 2.0f32, box_w, 15.0f32)
+        let sw_r: marrow.Rect = marrow.rect(col_r.x - 17.0f32, cy + 3.0f32, 13.0f32, 13.0f32)
+        ui_fill_rect(sw_r, if cs.color_valid { CFG_OUTLINE } else { CFG_BAD_BORDER })
+        ui_fill_rect(marrow.rect(sw_r.x + 1.0f32, sw_r.y + 1.0f32, 11.0f32, 11.0f32), cs.draft.gui_title_rgba)
+        let cres: marrow.InputResult = marrow.Ui.text_edit("inmis.cfg.col_in", cs.color_text, "0x404040", 12u32, col_r, 0u8)
+        if cres.changed {
+            cs.color_text = cres.value
+            if parse_gui_title_color(cs.color_text) is .Some(rgba) {
+                cs.color_valid = true
+                cs.draft.gui_title_color = cs.color_text.trim()
+                cs.draft.gui_title_rgba = rgba
+            } else {
+                cs.color_valid = false
+            }
+        }
+        if cres.focused { cs.any_text_focused = true }
+
+        // Row 10: blacklist CSV.
+        let by: f32 = y0 + 10.0f32 * CFG_ROW_H
+        kit_vanilla.mc_label_styled_sdk("inmis.cfg.bl_lbl", "Blacklist", rx, by + 5.0f32, 1.0f32, CFG_INK, false)
+        let bl_w: f32 = 160.0f32
+        let bl_r: marrow.Rect = marrow.rect(rx + rw - bl_w, by + 2.0f32, bl_w, 15.0f32)
+        let bres: marrow.InputResult = marrow.Ui.text_edit("inmis.cfg.bl_in", cs.blacklist_text, "ns:item,...", 512u32, bl_r, 0u8)
+        if bres.changed {
+            cs.blacklist_text = bres.value
+            config_set_blacklist_csv(mut cs.draft, cs.blacklist_text)
+        }
+        if bres.focused { cs.any_text_focused = true }
+
+        marrow.Ui.pop_clip()
+    } else {
+        // Tiers tab: 8 compact rows with `-`/`+` steppers for columns and rows.
+        marrow.Ui.push_clip(well)
+        let row_h: f32 = 20.0f32
+        let y0: f32 = well.y + 3.0f32
+        let rx: f32 = well.x + 6.0f32
+        let right: f32 = well.x + well.w - 6.0f32
+        let i: u64 = 0u64
+        while i < TIER_COUNT && i < cs.draft.backpacks.len() {
+            let ry: f32 = y0 + i.to_f32() * row_h
+            if (i % 2u64) == 1u64 {
+                ui_fill_rect(marrow.rect(well.x, ry, well.w, row_h), CFG_ROW_ALT)
+            }
+            let bt: BuiltinTier = builtin_tier(i)
+            let w: u8 = cs.draft.backpacks[i].row_width
+            let h: u8 = cs.draft.backpacks[i].num_rows
+            let cap: u16 = w.to_u16() * h.to_u16()
+            kit_vanilla.mc_label_styled_sdk("inmis.cfg.tn.$i", bt.fallback_name, rx, ry + 6.0f32, 1.0f32, CFG_INK, false)
+
+            // Cols stepper: [-] W [+]   Rows stepper: [-] H [+]   (cap)
+            let cx: f32 = right - 154.0f32
+            if kit_vanilla.mc_button_sdk(th, "inmis.cfg.wm.$i", "-", w > 1u8, marrow.rect(cx, ry + 3.0f32, 14.0f32, 14.0f32)) {
+                let (nw, nh): (u8, u8) = clamp_tier_dims((w - 1u8).to_u64(), h.to_u64())
+                cs.draft.backpacks[i].row_width = nw
+                cs.draft.backpacks[i].num_rows = nh
+            }
+            let ws: str = "${w}c"
+            let ww: f32 = marrow.Ui.measure_text(ws, 0u8, 1.0f32, 0u8)
+            kit_vanilla.mc_label_styled_sdk("inmis.cfg.wv.$i", ws, std.f32.floor(cx + 14.0f32 + (24.0f32 - ww) * 0.5f32), ry + 6.0f32, 1.0f32, CFG_INK, false)
+            if kit_vanilla.mc_button_sdk(th, "inmis.cfg.wp.$i", "+", w < MAX_ROW_WIDTH && (w.to_u64() + 1u64) * h.to_u64() <= MAX_BAG_SLOTS, marrow.rect(cx + 38.0f32, ry + 3.0f32, 14.0f32, 14.0f32)) {
+                let (nw, nh): (u8, u8) = clamp_tier_dims((w + 1u8).to_u64(), h.to_u64())
+                cs.draft.backpacks[i].row_width = nw
+                cs.draft.backpacks[i].num_rows = nh
+            }
+
+            let hx: f32 = cx + 60.0f32
+            if kit_vanilla.mc_button_sdk(th, "inmis.cfg.hm.$i", "-", h > 1u8, marrow.rect(hx, ry + 3.0f32, 14.0f32, 14.0f32)) {
+                let (nw, nh): (u8, u8) = clamp_tier_dims(w.to_u64(), (h - 1u8).to_u64())
+                cs.draft.backpacks[i].row_width = nw
+                cs.draft.backpacks[i].num_rows = nh
+            }
+            let hs: str = "${h}r"
+            let hw: f32 = marrow.Ui.measure_text(hs, 0u8, 1.0f32, 0u8)
+            kit_vanilla.mc_label_styled_sdk("inmis.cfg.hv.$i", hs, std.f32.floor(hx + 14.0f32 + (24.0f32 - hw) * 0.5f32), ry + 6.0f32, 1.0f32, CFG_INK, false)
+            if kit_vanilla.mc_button_sdk(th, "inmis.cfg.hp.$i", "+", h < MAX_NUM_ROWS && w.to_u64() * (h.to_u64() + 1u64) <= MAX_BAG_SLOTS, marrow.rect(hx + 38.0f32, ry + 3.0f32, 14.0f32, 14.0f32)) {
+                let (nw, nh): (u8, u8) = clamp_tier_dims(w.to_u64(), (h + 1u8).to_u64())
+                cs.draft.backpacks[i].row_width = nw
+                cs.draft.backpacks[i].num_rows = nh
+            }
+
+            kit_vanilla.mc_label_styled_sdk("inmis.cfg.cap.$i", "=$cap", hx + 58.0f32, ry + 6.0f32, 1.0f32, CFG_INK_DIM, false)
+            i += 1u64
+        }
+        marrow.Ui.pop_clip()
+    }
+
+    // Footer buttons: Reset | Cancel | Done.
+    let fy: f32 = py + ph - 28.0f32
+    let bw: f32 = std.f32.floor((pw - CFG_PAD * 2.0f32 - 12.0f32) / 3.0f32)
+    let lbl_reset: str = i18n_get("ui.inmis.config.reset", "Reset")
+    let lbl_cancel: str = i18n_get("ui.inmis.config.cancel", "Cancel")
+    let lbl_done: str = i18n_get("ui.inmis.config.done", "Done")
+
+    if kit_vanilla.mc_button_sdk(th, "inmis.cfg.reset", lbl_reset, true, marrow.rect(px + CFG_PAD, fy, bw, 20.0f32)) {
+        let def: Config = config_default()
+        cs.color_text = def.gui_title_color.clone()
+        cs.color_valid = true
+        cs.blacklist_text = ""
+        cs.draft = move def
+    }
+    if kit_vanilla.mc_button_sdk(th, "inmis.cfg.cancel", lbl_cancel, true, marrow.rect(px + CFG_PAD + bw + 6.0f32, fy, bw, 20.0f32)) {
+        return .Cancel
+    }
+    if kit_vanilla.mc_button_sdk(th, "inmis.cfg.done", lbl_done, cs.color_valid, marrow.rect(px + CFG_PAD + (bw + 6.0f32) * 2.0f32, fy, bw, 20.0f32)) {
+        return .SaveAndClose
+    }
+    .None
+}

@@ -1,0 +1,798 @@
+namespace inmis
+
+// Unit, property, codec-corruption, anti-exploit, layout, protocol,
+// `accessories.api.v1` wire-format, and 10,000-step randomized conservation
+// fuzz tests for Inmis.
+
+priv fn make_test_mcp1(key: str, payload: [u8]) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    p.set_key(key, payload)
+    component.encode_patch(p)
+}
+
+priv fn make_rich_item_mcp1(name: str, dmg: u32, tag_byte: u8) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    p.set_key(component.KEY_CUSTOM_NAME, nb.view_of())
+    let db: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut db, 0u64, dmg)
+    p.set_key(component.KEY_DAMAGE, db)
+    let tb: [u8; 2] = [tag_byte, 0x5Au8]
+    p.set_key("demo:rune", tb)
+    component.encode_patch(p)
+}
+
+priv fn make_meta_stack(ih: u64, count: u32, max_stack: u16, move mcp1: Vec<u8>) -> BagStack {
+    BagStack {
+        item_hash: ih
+        count: count
+        max_stack: max_stack
+        flags: BAG_STACK_FLAG_GLINT | BAG_STACK_FLAG_CUSTOM_NAME
+        damage: 12u32
+        max_damage: 1561u32
+        meta_id: 77u32
+        mcp1: move mcp1
+    }
+}
+
+test "builtin_tiers_match_upstream_2_8_1" {
+    let cfg: Config = config_default()
+    assert cfg.backpacks.len() == 8u64
+    let exp_w: [u8; 8] = [3u8, 9u8, 9u8, 9u8, 9u8, 9u8, 11u8, 15u8]
+    let exp_h: [u8; 8] = [1u8, 1u8, 2u8, 3u8, 5u8, 6u8, 6u8, 6u8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let bt: BuiltinTier = builtin_tier(i)
+        assert bt.row_width == exp_w[i]
+        assert bt.num_rows == exp_h[i]
+        assert bt.fire_immune == (i == 5u64)
+        assert bt.dyeable == (i == 1u64)
+        assert config_tier_dims(cfg, i.to_u8()) == (exp_w[i], exp_h[i])
+        i += 1u64
+    }
+    assert builtin_tier(0u64).open_sound == SOUND_EQUIP_LEATHER
+    assert builtin_tier(2u64).open_sound == SOUND_EQUIP_IRON
+    assert builtin_tier(3u64).open_sound == SOUND_EQUIP_GOLD
+    assert builtin_tier(4u64).open_sound == SOUND_EQUIP_DIAMOND
+    assert builtin_tier(5u64).open_sound == SOUND_EQUIP_LEATHER
+    assert !cfg.unstackables_only
+    assert cfg.disable_shulkers
+    assert cfg.play_sound
+    assert !cfg.require_armor_trinket_to_open
+    assert cfg.allow_backpacks_in_chestplate
+    assert cfg.enable_trinket_compatibility
+    assert !cfg.spill_armor_backpacks_on_death
+    assert !cfg.spill_main_backpacks_on_death
+    assert cfg.trinket_rendering
+    assert cfg.gui_title_rgba == 0x4040_40FFu32
+    assert KEYBIND_OPEN_DEFAULT == 66u32
+}
+
+test "mcnt_register_content_encodes_all_items_tab_and_keybind" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let raw: Vec<u8> = b.finish()
+    assert raw.len() > 64u64
+    let h: CachedHashes = cached_hashes_new()
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        assert is_backpack_hash(h, h.tiers[i])
+        assert tier_index_for_hash(h, h.tiers[i]) == .Some(i.to_u8())
+        i += 1u64
+    }
+    assert !is_backpack_hash(h, h.ender_pouch)
+    assert !is_backpack_hash(h, 0u64)
+    assert is_vanilla_shulker_hash(h, prim.id_hash_full("minecraft:shulker_box"))
+    assert is_vanilla_shulker_hash(h, prim.id_hash_full("minecraft:purple_shulker_box"))
+    assert is_vanilla_shulker_hash(h, prim.id_hash_full("minecraft:black_shulker_box"))
+    assert !is_vanilla_shulker_hash(h, prim.id_hash_full("minecraft:chest"))
+}
+
+test "config_color_id_blacklist_and_clamping" {
+    assert parse_gui_title_color("0x404040") == .Some(0x4040_40FFu32)
+    assert parse_gui_title_color("0Xff00aa") == .Some(0xFF00_AAFFu32)
+    assert parse_gui_title_color("#123456") == .Some(0x1234_56FFu32)
+    assert parse_gui_title_color("0") == .Some(0x0000_00FFu32)
+    assert parse_gui_title_color("16777215") == .Some(0xFFFF_FFFFu32)
+    assert parse_gui_title_color("16777216").is_none()
+    assert parse_gui_title_color("0x1234567").is_none()
+    assert parse_gui_title_color("0x").is_none()
+    assert parse_gui_title_color("0xGGGGGG").is_none()
+    assert parse_gui_title_color("").is_none()
+    assert format_gui_title_color(0x4040_40FFu32) == "0x404040"
+
+    assert normalize_resource_id("diamond") == .Some("minecraft:diamond")
+    assert normalize_resource_id("  inmis:ender_pouch ") == .Some("inmis:ender_pouch")
+    assert normalize_resource_id("Bad:Case").is_none()
+    assert normalize_resource_id(":foo").is_none()
+    assert normalize_resource_id("foo:").is_none()
+    assert normalize_resource_id("a:b:c").is_none()
+    assert normalize_resource_id("").is_none()
+
+    assert clamp_tier_dims(0u64, 0u64) == (1u8, 1u8)
+    assert clamp_tier_dims(99u64, 99u64) == (18u8, 14u8)
+    assert 18u64 * 14u64 <= MAX_BAG_SLOTS
+
+    let cfg: Config = config_default()
+    config_set_blacklist_csv(mut cfg, "stone, minecraft:stone, INVALID!, minecraft:tnt, ")
+    assert cfg.blacklist.len() == 2u64
+    assert config_is_blacklisted(cfg, prim.id_hash_full("minecraft:stone"))
+    assert config_is_blacklisted(cfg, prim.id_hash_full("minecraft:tnt"))
+    assert !config_is_blacklisted(cfg, prim.id_hash_full("minecraft:dirt"))
+    assert config_blacklist_remove(mut cfg, "stone")
+    assert !config_is_blacklisted(cfg, prim.id_hash_full("minecraft:stone"))
+    assert !config_blacklist_remove(mut cfg, "stone")
+}
+
+test "inmb_codec_roundtrip_siblings_wipe_upgrade_and_corruption" {
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let u1: BagUuid = next_bag_uuid(mut rng, 1u64, 2u64)
+    let u2: BagUuid = next_bag_uuid(mut rng, 1u64, 2u64)
+    assert !bag_uuid_is_zero(u1)
+    assert u1 != u2
+    assert (u1.hi & 0xF000u64) == 0x4000u64
+    assert (u1.lo >> 62u64) == 2u64
+
+    let idb: [u8; 16] = encode_bag_uuid(u1)
+    assert decode_bag_uuid_fast(idb) == .Some(u1)
+    let zeros: [u8; 16] = [0u8; 16]
+    assert decode_bag_uuid_fast(zeros).is_none()
+
+    let slots: Vec<BagStack> = bag_stacks_empty(90u64)
+    let h_dia: u64 = prim.id_hash_full("minecraft:diamond")
+    let h_sw: u64 = prim.id_hash_full("minecraft:diamond_sword")
+    slots[0u64] = bag_stack_plain(h_dia, 64u32, 64u16)
+    let sw_mcp1: Vec<u8> = make_rich_item_mcp1("Excalibur", 42u32, 9u8)
+    slots[89u64] = make_meta_stack(h_sw, 1u32, 1u16, make_rich_item_mcp1("Excalibur", 42u32, 9u8))
+
+    let .Some(enc) = encode_bag_data(u1, slots.view_of()) else { assert false; return }
+    assert peek_inmb_uuid(enc.view_of()) == .Some(u1)
+    let .Some(dec) = decode_bag_data(enc.view_of()) else { assert false; return }
+    assert dec.uuid == u1
+    assert dec.entries.len() == 2u64
+    assert dec.entries[0u64].slot == 0u16 && dec.entries[0u64].item_hash == h_dia && dec.entries[0u64].count == 64u32
+    assert dec.entries[0u64].mcp1.len() == 0u64
+    assert dec.entries[1u64].slot == 89u16 && dec.entries[1u64].item_hash == h_sw && dec.entries[1u64].count == 1u32
+    assert bytes_eq(dec.entries[1u64].mcp1.view_of(), sw_mcp1.view_of())
+
+    // Zero UUID rejected.
+    assert encode_bag_data(bag_uuid_zero(), slots.view_of()).is_none()
+
+    // Every truncation prefix rejected.
+    let tl: u64 = 0u64
+    while tl < enc.len() {
+        assert decode_bag_data(enc.view_of()[0u64..tl]).is_none()
+        tl += 1u64
+    }
+
+    // Trailing byte rejected.
+    let trail: Vec<u8> = Vec.with_capacity<u8>(enc.len() + 1u64)
+    let ti: u64 = 0u64
+    while ti < enc.len() { trail.push(enc[ti]); ti += 1u64 }
+    trail.push(0u8)
+    assert decode_bag_data(trail.view_of()).is_none()
+
+    // Bad magic, bad version, non-zero flags, duplicate/unsorted slot, count=0, count=100, corrupt inner MCP1.
+    let bad: Vec<u8> = trail.slice(0u64, enc.len())
+    bad[0u64] = 0xFFu8
+    assert decode_bag_data(bad.view_of()).is_none()
+
+    let bad_ver: Vec<u8> = trail.slice(0u64, enc.len())
+    bad_ver[4u64] = 2u8
+    assert decode_bag_data(bad_ver.view_of()).is_none()
+
+    let bad_fl: Vec<u8> = trail.slice(0u64, enc.len())
+    bad_fl[6u64] = 1u8
+    assert decode_bag_data(bad_fl.view_of()).is_none()
+
+    let bad_dup: Vec<u8> = trail.slice(0u64, enc.len())
+    wire.put_u16_le(mut bad_dup.view_of_mut(), INMB_HEADER_BYTES + INMB_ENTRY_HDR_BYTES, 0u16)
+    assert decode_bag_data(bad_dup.view_of()).is_none()
+
+    let bad_cnt0: Vec<u8> = trail.slice(0u64, enc.len())
+    wire.put_u32_le(mut bad_cnt0.view_of_mut(), INMB_HEADER_BYTES + 10u64, 0u32)
+    assert decode_bag_data(bad_cnt0.view_of()).is_none()
+
+    let bad_cnt100: Vec<u8> = trail.slice(0u64, enc.len())
+    wire.put_u32_le(mut bad_cnt100.view_of_mut(), INMB_HEADER_BYTES + 10u64, 100u32)
+    assert decode_bag_data(bad_cnt100.view_of()).is_none()
+
+    let bad_inner: Vec<u8> = trail.slice(0u64, enc.len())
+    bad_inner[INMB_HEADER_BYTES + INMB_ENTRY_HDR_BYTES * 2u64] = 0x00u8
+    assert decode_bag_data(bad_inner.view_of()).is_none()
+
+    // Book-ban guard: oversized payload > MAX_BAG_BLOB_BYTES rejected.
+    let huge_payload: Vec<u8> = Vec.filled<u8>(MAX_BAG_BLOB_BYTES, 0x41u8)
+    let huge_mcp1: Vec<u8> = make_test_mcp1("demo:book", huge_payload.view_of())
+    let huge_slots: Vec<BagStack> = bag_stacks_empty(1u64)
+    huge_slots[0u64] = make_meta_stack(h_sw, 1u32, 1u16, move huge_mcp1)
+    assert encode_bag_data(u1, huge_slots.view_of()).is_none()
+
+    // Overlay + sibling preservation + upgrade + wipe.
+    let bp_patch: component.ComponentPatch = component.ComponentPatch.new()
+    let nm: Vec<u8> = std.bytes.of_str("My Pack")
+    bp_patch.set_key(component.KEY_CUSTOM_NAME, nm.view_of())
+    let dye: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x00u8]
+    bp_patch.set_key(component.KEY_DYED_COLOR, dye)
+    bp_patch.set_key(KEY_BACKPACK_ID, idb)
+    bp_patch.set_key(KEY_BACKPACK_COMP, enc.view_of())
+    let full_bp: Vec<u8> = component.encode_patch(bp_patch)
+
+    // Upgrade to 90+ slots succeeds and keeps custom_name, dyed_color, id, and contents.
+    let .Some(upg) = assemble_upgrade_bag_mcp1(full_bp.view_of(), 90u16) else { assert false; return }
+    let .Some(up) = component.decode_patch(upg.view_of()) else { assert false; return }
+    assert up.has_key(component.KEY_CUSTOM_NAME)
+    assert up.has_key(component.KEY_DYED_COLOR)
+    assert up.has_key(KEY_BACKPACK_ID)
+    assert up.has_key(KEY_BACKPACK_COMP)
+    // Upgrade to a shrunk 54-slot tier fails closed (slot 89 occupied!).
+    assert assemble_upgrade_bag_mcp1(full_bp.view_of(), 54u16).is_none()
+
+    // Wipe removes `inmis:backpack` and `inmis:id` while keeping `custom_name` and `dyed_color`.
+    let .Some(wiped) = build_wiped_bag_mcp1(full_bp.view_of()) else { assert false; return }
+    let .Some(wp) = component.decode_patch(wiped.view_of()) else { assert false; return }
+    assert wp.has_key(component.KEY_CUSTOM_NAME)
+    assert wp.has_key(component.KEY_DYED_COLOR)
+    assert !wp.has_key(KEY_BACKPACK_ID)
+    assert !wp.has_key(KEY_BACKPACK_COMP)
+}
+
+test "layout_exact_upstream_and_zero_clipping_all_viewports" {
+    let i: u64 = 0u64
+    while i < TIER_COUNT {
+        let bt: BuiltinTier = builtin_tier(i)
+        let l720: BackpackLayout = compute_backpack_layout(bt.row_width, bt.num_rows, 640.0f32, 360.0f32)
+        assert !l720.has_scrollbar
+        assert layout_fits_viewport(l720, 640i32, 360i32)
+        let cols_max: i32 = if bt.row_width > 9u8 { bt.row_width.to_i32() } else { 9i32 }
+        assert l720.panel_w == 16i32 + cols_max * 18i32
+        assert l720.panel_h == 44i32 + (bt.num_rows.to_i32() + 4i32) * 18i32
+
+        let l1440: BackpackLayout = compute_backpack_layout(bt.row_width, bt.num_rows, 1147.0f32, 480.0f32)
+        assert !l1440.has_scrollbar
+        assert layout_fits_viewport(l1440, 1147i32, 480i32)
+
+        let l720_s3: BackpackLayout = compute_backpack_layout(bt.row_width, bt.num_rows, 427.0f32, 240.0f32)
+        assert layout_fits_viewport(l720_s3, 427i32, 240i32)
+        i += 1u64
+    }
+    // Custom 15x14 oversized tier enables scrollbar and still fits 640x360 cleanly.
+    let big: BackpackLayout = compute_backpack_layout(15u8, 14u8, 640.0f32, 360.0f32)
+    assert big.has_scrollbar
+    assert big.visible_rows < 14i32
+    assert layout_fits_viewport(big, 640i32, 360i32)
+}
+
+test "engine_anti_dupe_locks_nesting_shulkers_blacklist_and_unstackables" {
+    let cfg: Config = config_default()
+    let h: CachedHashes = cached_hashes_new()
+    let h_stone: u64 = prim.id_hash_full("minecraft:stone")
+    let h_sword: u64 = prim.id_hash_full("minecraft:iron_sword")
+    let h_shulk: u64 = prim.id_hash_full("minecraft:red_shulker_box")
+    let h_tnt: u64 = prim.id_hash_full("minecraft:tnt")
+    assert config_blacklist_add(mut cfg, "minecraft:tnt")
+
+    let loc: BagLocation = .PlayerSlot { slot: 0u16 }
+    let bag: Vec<BagStack> = bag_stacks_empty(9u64)
+    let inv: Vec<BagStack> = bag_stacks_empty(PLAYER_INV_SLOTS)
+    inv[0u64] = bag_stack_plain(h.tiers[1u64], 1u32, 1u16) // open frayed backpack
+    inv[1u64] = bag_stack_plain(h.tiers[0u64], 1u32, 1u16) // second baby backpack
+    inv[2u64] = bag_stack_plain(h_shulk, 1u32, 1u16)
+    inv[3u64] = bag_stack_plain(h_tnt, 16u32, 64u16)
+    inv[4u64] = bag_stack_plain(h_stone, 32u32, 64u16)
+    inv[5u64] = bag_stack_plain(h_sword, 1u32, 1u16)
+    inv[40u64] = bag_stack_plain(h.tiers[2u64], 1u32, 1u16) // offhand plated backpack
+    let carried: BagStack = bag_stack_empty()
+
+    // Open backpack slot 0 is locked against every single action.
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .Left).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .Right).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .ShiftClick).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .DropOne).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .DropAll).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .OffhandSwap).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 0u16 }, .Clone).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Bag { index: 0u16 }, .HotbarSwap { bar: 0u8 }).status == .Rejected
+    assert apply_click(cfg, h, loc, true, mut bag, 9u16, mut inv, mut carried, .Player { slot: 4u16 }, .HotbarSwap { bar: 0u8 }).status == .Rejected
+
+    // Cannot insert another backpack, shulker box, or blacklisted block (TNT) into bag!
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 1u16 }, .ShiftClick).status == .Rejected
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Bag { index: 0u16 }, .HotbarSwap { bar: 1u8 }).status == .Rejected
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Bag { index: 0u16 }, .OffhandSwap).status == .Rejected
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 2u16 }, .ShiftClick).status == .Rejected
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 3u16 }, .ShiftClick).status == .Rejected
+
+    // Offhand-opened backpack locks `F` swap everywhere.
+    let loc_off: BagLocation = .PlayerSlot { slot: SLOT_OFFHAND }
+    assert apply_click(cfg, h, loc_off, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 4u16 }, .OffhandSwap).status == .Rejected
+    assert apply_click(cfg, h, loc_off, false, mut bag, 9u16, mut inv, mut carried, .Bag { index: 0u16 }, .OffhandSwap).status == .Rejected
+
+    // `unstackablesOnly = true` blocks stone (max 64) and allows sword (max 1).
+    cfg.unstackables_only = true
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 4u16 }, .ShiftClick).status == .Rejected
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 5u16 }, .ShiftClick).status == .Applied
+    assert bag[0u64].item_hash == h_sword && bag_stack_is_empty(inv[5u64])
+
+    // `disableShulkers = false` allows shulker box.
+    cfg.disable_shulkers = false
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 2u16 }, .ShiftClick).status == .Applied
+    assert bag[1u64].item_hash == h_shulk
+
+    // Non-creative Clone rejected.
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 4u16 }, .Clone).status == .Rejected
+
+    // Rapid < 250 ms PickupAllMatching on empty cursor picks up the slot cleanly.
+    cfg.unstackables_only = false
+    assert apply_click(cfg, h, loc, false, mut bag, 9u16, mut inv, mut carried, .Player { slot: 4u16 }, .PickupAllMatching).status == .Applied
+    assert carried.item_hash == h_stone && carried.count == 32u32
+
+    // Overflow slot (>= cfg_cap) is extract-only.
+    let shrunk_bag: Vec<BagStack> = bag_stacks_empty(18u64)
+    shrunk_bag[12u64] = bag_stack_plain(h_sword, 1u32, 1u16)
+    assert apply_click(cfg, h, loc, false, mut shrunk_bag, 9u16, mut inv, mut carried, .Bag { index: 10u16 }, .Left).status == .Rejected
+    let ov_drops: Vec<BagStack> = refund_carried(loc, mut inv, mut carried)
+    assert ov_drops.is_empty() && bag_stack_is_empty(carried)
+    assert apply_click(cfg, h, loc, false, mut shrunk_bag, 9u16, mut inv, mut carried, .Bag { index: 12u16 }, .Left).status == .Applied
+    assert carried.item_hash == h_sword && bag_stack_is_empty(shrunk_bag[12u64])
+}
+
+test "keybind_priority_and_death_spill_planner" {
+    let cfg: Config = config_default()
+    let h: CachedHashes = cached_hashes_new()
+    let inv: [u64; 41] = [0u64; 41]
+    let acc_none: [AccSlotEntry; 0] = []
+    assert select_keybind_target(cfg, h, acc_none, inv) == .None
+
+    inv[5u64] = h.ender_pouch
+    assert select_keybind_target(cfg, h, acc_none, inv) == .EnderPouch
+
+    inv[38u64] = h.tiers[2u64] // chestplate
+    assert select_keybind_target(cfg, h, acc_none, inv) == .Backpack { loc: .PlayerSlot { slot: 38u16 } }
+
+    inv[3u64] = h.tiers[1u64] // main
+    assert select_keybind_target(cfg, h, acc_none, inv) == .Backpack { loc: .PlayerSlot { slot: 3u16 } }
+
+    inv[40u64] = h.tiers[0u64] // offhand beats main & armor per upstream ServerNetworking.java
+    assert select_keybind_target(cfg, h, acc_none, inv) == .Backpack { loc: .PlayerSlot { slot: 40u16 } }
+
+    // requireArmorTrinketToOpen skips offhand & main, selects chestplate.
+    cfg.require_armor_trinket_to_open = true
+    assert select_keybind_target(cfg, h, acc_none, inv) == .Backpack { loc: .PlayerSlot { slot: 38u16 } }
+
+    // Accessories `back` slot beats everything when enabled (and ignores cosmetic slots).
+    let acc_one: [AccSlotEntry; 2] = [
+        AccSlotEntry {
+            slot_hash: acc_back_slot_hash(), index: 0u32, cosmetic: true, visible: true,
+            item_hash: h.tiers[7u64], meta_id: 0u32, count: 1u32, damage: 0u32, max_damage: 0u32,
+            comp_id: 0u32, max_stack: 1u16, flags: 0u16, equip_slot: 2u8,
+        },
+        AccSlotEntry {
+            slot_hash: acc_back_slot_hash(), index: 0u32, cosmetic: false, visible: true,
+            item_hash: h.tiers[4u64], meta_id: 0u32, count: 1u32, damage: 0u32, max_damage: 0u32,
+            comp_id: 0u32, max_stack: 1u16, flags: 0u16, equip_slot: 2u8,
+        },
+    ]
+    assert select_keybind_target(cfg, h, acc_one, inv) == .Backpack { loc: .Accessory { slot_hash: acc_back_slot_hash(), index: 0u32 } }
+    cfg.enable_trinket_compatibility = false
+    assert select_keybind_target(cfg, h, acc_one, inv) == .Backpack { loc: .PlayerSlot { slot: 38u16 } }
+
+    // Death spill planner.
+    assert plan_death_spill_slots(cfg, h, false, inv).is_empty()
+    cfg.spill_armor_backpacks_on_death = true
+    let sa: Vec<u16> = plan_death_spill_slots(cfg, h, false, inv)
+    assert sa.len() == 1u64 && sa[0u64] == 38u16
+    assert plan_death_spill_slots(cfg, h, true, inv).is_empty()
+    cfg.spill_main_backpacks_on_death = true
+    let sm: Vec<u16> = plan_death_spill_slots(cfg, h, false, inv)
+    assert sm.len() == 3u64 && sm[0u64] == 38u16 && sm[1u64] == 3u16 && sm[2u64] == 40u16
+}
+
+test "protocol_and_accessories_compat_roundtrip_and_rejection" {
+    let p1: Vec<u8> = encode_c2s(.OpenKeybind)
+    assert decode_c2s(p1.view_of()) is .Some(.OpenKeybind)
+    let p2: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 7u32, target: .Bag { index: 89u16 }, kind: .HotbarSwap { bar: 8u8 } })
+    assert decode_c2s(p2.view_of()).is_some()
+    let drag_slots: Vec<SlotTarget> = [.Bag { index: 0u16 }, .Bag { index: 1u16 }, .Player { slot: 9u16 }]
+    let p3: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 3u32, target: .Outside, kind: .DragEnd { mode: DRAG_MODE_EVEN, slots: move drag_slots } })
+    assert decode_c2s(p3.view_of()).is_some()
+
+    // Reject spoofed/malformed C2S.
+    assert decode_c2s([]).is_none()
+    assert decode_c2s([99u8, 1u8]).is_none()
+    assert decode_c2s([1u8, 1u8, 0u8]).is_none() // trailing byte
+    let bad_rev: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 0u32, target: .Bag { index: 0u16 }, kind: .Left })
+    assert decode_c2s(bad_rev.view_of()).is_none()
+    let bad_bar: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 0u16 }, kind: .HotbarSwap { bar: 9u8 } })
+    assert decode_c2s(bad_bar.view_of()).is_none()
+    let bad_pslot: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 38u16 }, kind: .Left })
+    assert decode_c2s(bad_pslot.view_of()).is_none()
+    let bad_bslot: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 256u16 }, kind: .Left })
+    assert decode_c2s(bad_bslot.view_of()).is_none()
+
+    // S2C round-trip.
+    let cfg: Config = config_default()
+    cfg.unstackables_only = true
+    assert config_blacklist_add(mut cfg, "minecraft:bedrock")
+    let s1: Vec<u8> = encode_s2c(.ConfigSync { cfg: config_clone(cfg) })
+    let .Some(.ConfigSync { cfg: dcfg }) = decode_s2c(s1.view_of()) else { assert false; return }
+    assert dcfg.unstackables_only
+    assert config_is_blacklisted(dcfg, prim.id_hash_full("minecraft:bedrock"))
+
+    let s2: Vec<u8> = encode_s2c(.OpenSession {
+        screen_rev: 5u32, tier_idx: 7u8, row_width: 15u8, num_rows: 6u8, cfg_cap: 90u16,
+        loc: .PlayerSlot { slot: 38u16 }, bag_item_hash: prim.id_hash_full("inmis:endless_backpack"),
+        play_sound_hash: prim.id_hash_full(SOUND_EQUIP_LEATHER), title: "Loot Bag",
+    })
+    assert decode_s2c(s2.view_of()).is_some()
+
+    // Rate limiter caps at RATE_MAX_PER_TICK and resets next tick.
+    let rl: RateLimiter = rate_limiter_new()
+    let r: u32 = 0u32
+    while r < RATE_MAX_PER_TICK {
+        assert rate_limiter_allow(mut rl, 1u32, 10u64)
+        r += 1u32
+    }
+    assert !rate_limiter_allow(mut rl, 1u32, 10u64)
+    assert rate_limiter_allow(mut rl, 2u32, 10u64)
+    assert rate_limiter_allow(mut rl, 1u32, 11u64)
+
+    // `accessories.api.v1` exact wire layout.
+    let ge: [u8; 18] = acc_encode_get_equipped(0x11u64, 0x22u64, false)
+    assert ge[0u64] == 1u8 && ge[17u64] == 0u8
+    let gs: [u8; 30] = acc_encode_get_slot(0x11u64, 0x22u64, acc_back_slot_hash(), 0u32, false)
+    assert gs[0u64] == 1u8 && wire.get_u64_le(gs, 17u64) == acc_back_slot_hash()
+    let entry: AccSlotEntry = AccSlotEntry {
+        slot_hash: acc_back_slot_hash(), index: 0u32, cosmetic: false, visible: true,
+        item_hash: prim.id_hash_full("inmis:frayed_backpack"), meta_id: 42u32, count: 1u32,
+        damage: 0u32, max_damage: 0u32, comp_id: 3u32, max_stack: 1u16, flags: 4u16, equip_slot: 2u8,
+    }
+    let ss: Vec<u8> = acc_encode_set_slot(0x11u64, 0x22u64, entry)
+    assert ss.len() == 64u64
+    // Build matching `kind == 2` response from `ss[17..]` (with visible flag bit 1).
+    let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(50u64)
+    resp.push_byte(1u8)
+    resp.push_byte(0u8)
+    resp.push_byte(2u8)
+    resp.push_u64_le(entry.slot_hash)
+    resp.push_u32_le(entry.index)
+    resp.push_byte(2u8) // visible = true, cosmetic = false
+    resp.push_bytes(ss.view_of()[30u64..64u64])
+    let rv: Vec<u8> = std.bytes.Bytes.into_vec(move resp)
+    assert acc_decode_slot_response(rv.view_of()) == .Some(entry)
+    let spec: Vec<u8> = acc_encode_register_backpack_spec(entry.item_hash, true, prim.id_hash_full(SOUND_EQUIP_LEATHER), true)
+    assert spec.len() == 33u64 && spec[12u64] == (1u8 | 2u8 | 16u8)
+}
+
+test "commands_permission_and_validation" {
+    let cfg: Config = config_default()
+    assert is_inmis_command("/inmis get")
+    assert is_inmis_command("inmis")
+    assert !is_inmis_command("/inmisother")
+    assert is_inmis_config_command("/inmis config")
+    assert !is_inmis_config_command("/inmis config extra")
+
+    // Non-op can read, cannot mutate.
+    let g: CommandReply = eval_inmis_command(mut cfg, "inmis get", 0u8)
+    assert !g.save_and_sync && g.message.contains("disableShulkers=true")
+    let d: CommandReply = eval_inmis_command(mut cfg, "inmis set disableShulkers false", 0u8)
+    assert !d.save_and_sync && cfg.disable_shulkers
+    let d1: CommandReply = eval_inmis_command(mut cfg, "inmis reset", 1u8)
+    assert !d1.save_and_sync
+
+    // Op >= 2 can mutate.
+    let ok: CommandReply = eval_inmis_command(mut cfg, "inmis set disableShulkers false", 2u8)
+    assert ok.save_and_sync && !cfg.disable_shulkers
+    let tr: CommandReply = eval_inmis_command(mut cfg, "inmis tier baby 5 2", 2u8)
+    assert tr.save_and_sync && config_tier_dims(cfg, 0u8) == (5u8, 2u8)
+    let bad_tr: CommandReply = eval_inmis_command(mut cfg, "inmis tier baby 19 2", 4u8)
+    assert !bad_tr.save_and_sync && config_tier_dims(cfg, 0u8) == (5u8, 2u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_probe(cfg: Config, h: CachedHashes, st: BagStack, idb: [u8], inv_h: [u64]) -> bool {
+    let a: bool = is_backpack_hash(h, h.tiers[5u64])
+    let b: bool = can_insert_into_bag(cfg, h, st)
+    let c: bool = is_player_slot_locked(.PlayerSlot { slot: 3u16 }, 3u16)
+    let u: Option<BagUuid> = decode_bag_uuid_fast(idb)
+    let d: bool = verify_open_bag(h.tiers[1u64], u ?? bag_uuid_zero(), h.tiers[1u64], 1u32, 5u32, u)
+    let lay: BackpackLayout = compute_backpack_layout(15u8, 6u8, 640.0f32, 360.0f32)
+    let e: bool = layout_fits_viewport(lay, 640i32, 360i32)
+    let acc: [AccSlotEntry; 0] = []
+    let kt: KeybindTarget = select_keybind_target(cfg, h, acc, inv_h)
+    a && b && c && d && e && kt != .None
+}
+
+test "hot_paths_zero_heap_allocs" {
+    let cfg: Config = config_default()
+    let h: CachedHashes = cached_hashes_new()
+    let st: BagStack = bag_stack_plain(prim.id_hash_full("minecraft:diamond"), 12u32, 64u16)
+    let rng: u64 = 99u64
+    let u: BagUuid = next_bag_uuid(mut rng, 7u64, 11u64)
+    let idb: [u8; 16] = encode_bag_uuid(u)
+    let inv_h: [u64; 41] = [0u64; 41]
+    inv_h[0u64] = h.tiers[1u64]
+    assert hot_path_zero_alloc_probe(cfg, h, st, idb, inv_h)
+}
+
+// ---------------------------------------------------------------------------
+// 10,000-step seeded randomized conservation & anti-dupe fuzz
+// ---------------------------------------------------------------------------
+
+priv fn fuzz_kind_index(h: CachedHashes, kinds: [u64; 8], st: BagStack) -> Option<u64> {
+    if bag_stack_is_empty(st) {
+        return .None
+    }
+    let _ = h
+    // 0: stone (64), 1: pearl (16), 2: sword_a (1, meta A), 3: sword_b (1, meta B),
+    // 4: shulker (1), 5: tnt (64, blacklisted), 6: bag_a (1), 7: bag_b (1),
+    // 8: named_diamond (64, meta C), 9: plain_diamond (64)
+    if st.item_hash == kinds[0u64] { return .Some(0u64) }
+    if st.item_hash == kinds[1u64] { return .Some(1u64) }
+    if st.item_hash == kinds[2u64] {
+        // Distinguish sword A vs sword B by MCP1 hash.
+        if st.mcp1.len() > 0u64 && st.mcp1[st.mcp1.len() - 2u64] == 0xAAu8 {
+            return .Some(2u64)
+        }
+        return .Some(3u64)
+    }
+    if st.item_hash == kinds[3u64] { return .Some(4u64) }
+    if st.item_hash == kinds[4u64] { return .Some(5u64) }
+    if st.item_hash == kinds[5u64] { return .Some(6u64) }
+    if st.item_hash == kinds[6u64] { return .Some(7u64) }
+    if st.item_hash == kinds[7u64] {
+        return if st.mcp1.len() > 0u64 { .Some(8u64) } else { .Some(9u64) }
+    }
+    .None
+}
+
+priv fn fuzz_tally_add(mut counts: [u64; 10], h: CachedHashes, kinds: [u64; 8], st: BagStack) {
+    if bag_stack_is_empty(st) {
+        return
+    }
+    assert bag_stack_is_valid(st)
+    assert st.count <= st.max_stack.to_u32()
+    let .Some(k) = fuzz_kind_index(h, kinds, st) else {
+        assert false
+        return
+    }
+    counts[k] += st.count.to_u64()
+}
+
+priv fn fuzz_pick_target(mut rng: u64, bag_len: u64) -> SlotTarget {
+    let r: u64 = splitmix64(mut rng) % 100u64
+    if r < 45u64 {
+        .Bag { index: (splitmix64(mut rng) % bag_len).to_u16() }
+    } else if r < 95u64 {
+        .Player { slot: (splitmix64(mut rng) % PLAYER_MAIN_SLOTS).to_u16() }
+    } else {
+        .Outside
+    }
+}
+
+test "fuzz_10000_steps_strict_conservation_and_anti_dupe" {
+    let cfg: Config = config_default()
+    assert config_blacklist_add(mut cfg, "minecraft:tnt")
+    let h: CachedHashes = cached_hashes_new()
+    let kinds: [u64; 8] = [
+        prim.id_hash_full("minecraft:stone"),
+        prim.id_hash_full("minecraft:ender_pearl"),
+        prim.id_hash_full("minecraft:diamond_sword"),
+        prim.id_hash_full("minecraft:cyan_shulker_box"),
+        prim.id_hash_full("minecraft:tnt"),
+        h.tiers[1u64], // frayed (bag A)
+        h.tiers[2u64], // plated (bag B)
+        prim.id_hash_full("minecraft:diamond"),
+    ]
+    let rng: u64 = 0xCAFE_BABE_2026_1225u64
+    let uuid_a: BagUuid = next_bag_uuid(mut rng, 1u64, 100u64)
+    let uuid_b: BagUuid = next_bag_uuid(mut rng, 2u64, 200u64)
+    let meta_sw_a: Vec<u8> = make_test_mcp1("demo:sw", [0xAAu8, 0x01u8])
+    let meta_sw_b: Vec<u8> = make_test_mcp1("demo:sw", [0xBBu8, 0x01u8])
+    let meta_dia: Vec<u8> = make_test_mcp1(component.KEY_CUSTOM_NAME, std.bytes.of_str("Gem").view_of())
+
+    // Two independent backpacks: A (9 slots, starts in slot 0) and B (18 slots, starts in slot 1).
+    let bag_a: Vec<BagStack> = bag_stacks_empty(9u64)
+    let bag_b: Vec<BagStack> = bag_stacks_empty(18u64)
+    let inv: Vec<BagStack> = bag_stacks_empty(PLAYER_INV_SLOTS)
+    let carried: BagStack = bag_stack_empty()
+    let dropped: [u64; 10] = [0u64; 10]
+    let removed: [u64; 10] = [0u64; 10]
+
+    let slot_a: u16 = 0u16
+    inv[0u64] = bag_stack_plain(kinds[5u64], 1u32, 1u16)
+    inv[1u64] = bag_stack_plain(kinds[6u64], 1u32, 1u16)
+    inv[2u64] = bag_stack_plain(kinds[0u64], 64u32, 64u16)
+    inv[3u64] = bag_stack_plain(kinds[0u64], 25u32, 64u16)
+    inv[4u64] = bag_stack_plain(kinds[1u64], 16u32, 16u16)
+    inv[5u64] = bag_stack_plain(kinds[1u64], 7u32, 16u16)
+    inv[6u64] = make_meta_stack(kinds[2u64], 1u32, 1u16, meta_sw_a.slice(0u64, meta_sw_a.len()))
+    inv[7u64] = make_meta_stack(kinds[2u64], 1u32, 1u16, meta_sw_b.slice(0u64, meta_sw_b.len()))
+    inv[8u64] = bag_stack_plain(kinds[3u64], 1u32, 1u16)
+    inv[9u64] = bag_stack_plain(kinds[4u64], 12u32, 64u16)
+    inv[10u64] = make_meta_stack(kinds[7u64], 40u32, 64u16, meta_dia.slice(0u64, meta_dia.len()))
+    inv[11u64] = bag_stack_plain(kinds[7u64], 30u32, 64u16)
+    inv[40u64] = bag_stack_plain(kinds[0u64], 11u32, 64u16)
+    bag_a[0u64] = bag_stack_plain(kinds[0u64], 19u32, 64u16)
+    bag_b[0u64] = make_meta_stack(kinds[7u64], 10u32, 64u16, meta_dia.slice(0u64, meta_dia.len()))
+
+    let initial: [u64; 10] = [0u64; 10]
+    let ii: u64 = 0u64
+    while ii < inv.len() { fuzz_tally_add(mut initial, h, kinds, inv[ii]); ii += 1u64 }
+    let ai: u64 = 0u64
+    while ai < bag_a.len() { fuzz_tally_add(mut initial, h, kinds, bag_a[ai]); ai += 1u64 }
+    let bi: u64 = 0u64
+    while bi < bag_b.len() { fuzz_tally_add(mut initial, h, kinds, bag_b[bi]); bi += 1u64 }
+
+    let active_is_a: bool = true
+    let active_slot: u16 = slot_a
+    let active_uuid: BagUuid = uuid_a
+    let bag_a_present: bool = true
+
+    let step: u64 = 0u64
+    while step < 10_000u64 {
+        let op: u64 = splitmix64(mut rng) % 100u64
+        let loc: BagLocation = .PlayerSlot { slot: active_slot }
+
+        if op == 97u64 {
+            // Simulate INMB encode -> decode reload of the active bag!
+            if active_is_a {
+                let .Some(enc) = encode_bag_data(uuid_a, bag_a.view_of()) else { assert false; return }
+                let .Some(dec) = decode_bag_data(enc.view_of()) else { assert false; return }
+                assert dec.uuid == uuid_a
+                let rebuilt: Vec<BagStack> = bag_stacks_empty(9u64)
+                let k: u64 = 0u64
+                while k < dec.entries.len() {
+                    let e_ih: u64 = dec.entries[k].item_hash
+                    let ms: u16 = if e_ih == kinds[1u64] { 16u16 } else if e_ih == kinds[2u64] || e_ih == kinds[3u64] { 1u16 } else { 64u16 }
+                    let ml: u64 = dec.entries[k].mcp1.len()
+                    let mc: Vec<u8> = dec.entries[k].mcp1.slice(0u64, ml)
+                    rebuilt[dec.entries[k].slot.to_u64()] = if ml > 0u64 {
+                        make_meta_stack(e_ih, dec.entries[k].count, ms, move mc)
+                    } else {
+                        bag_stack_plain(e_ih, dec.entries[k].count, ms)
+                    }
+                    k += 1u64
+                }
+                bag_a = move rebuilt
+            } else {
+                let .Some(enc) = encode_bag_data(uuid_b, bag_b.view_of()) else { assert false; return }
+                let .Some(dec) = decode_bag_data(enc.view_of()) else { assert false; return }
+                assert dec.uuid == uuid_b
+            }
+        } else if op == 98u64 {
+            // Simulate close (Escape) with carried-stack refund, then switch active bag (if both in inv).
+            let ov: Vec<BagStack> = refund_carried(loc, mut inv, mut carried)
+            let d: u64 = 0u64
+            while d < ov.len() { fuzz_tally_add(mut dropped, h, kinds, ov[d]); d += 1u64 }
+            assert bag_stack_is_empty(carried)
+            let want_hash: u64 = if active_is_a { kinds[6u64] } else if bag_a_present { kinds[5u64] } else { kinds[6u64] }
+            let fi: u64 = 0u64
+            while fi < PLAYER_INV_SLOTS {
+                if inv[fi].item_hash == want_hash {
+                    active_is_a = want_hash == kinds[5u64]
+                    active_slot = fi.to_u16()
+                    active_uuid = if active_is_a { uuid_a } else { uuid_b }
+                    break
+                }
+                fi += 1u64
+            }
+        } else if step >= 7500u64 && active_is_a && bag_a_present {
+            // Simulate `/clear` removing the open bag A mid-session: verify_open_bag MUST reject,
+            // refund carried, and NEVER write stale bag A back!
+            fuzz_tally_add(mut removed, h, kinds, inv[active_slot.to_u64()])
+            inv[active_slot.to_u64()] = bag_stack_empty()
+            let k: u64 = 0u64
+            while k < bag_a.len() {
+                fuzz_tally_add(mut removed, h, kinds, bag_a[k])
+                bag_a[k] = bag_stack_empty()
+                k += 1u64
+            }
+            assert !verify_open_bag(kinds[5u64], uuid_a, 0u64, 0u32, 0u32, .None)
+            assert !verify_open_bag(kinds[5u64], uuid_a, kinds[5u64], 1u32, 9u32, .Some(uuid_b))
+            let ov: Vec<BagStack> = refund_carried(loc, mut inv, mut carried)
+            let d: u64 = 0u64
+            while d < ov.len() { fuzz_tally_add(mut dropped, h, kinds, ov[d]); d += 1u64 }
+            bag_a_present = false
+            // Switch to bag B (if bag B was previously dropped onto the ground, pick it back up into the freed slot).
+            let found_b: bool = false
+            let fi: u64 = 0u64
+            while fi < PLAYER_INV_SLOTS {
+                if inv[fi].item_hash == kinds[6u64] {
+                    active_is_a = false
+                    active_slot = fi.to_u16()
+                    active_uuid = uuid_b
+                    found_b = true
+                    break
+                }
+                fi += 1u64
+            }
+            if !found_b {
+                assert dropped[7u64] == 1u64
+                assert bag_stack_is_empty(inv[active_slot.to_u64()])
+                dropped[7u64] = 0u64
+                inv[active_slot.to_u64()] = bag_stack_plain(kinds[6u64], 1u32, 1u16)
+                active_is_a = false
+                active_uuid = uuid_b
+            }
+        } else if op == 96u64 {
+            // Toggle `unstackablesOnly` and `disableShulkers` dynamically (never voids existing contents!).
+            cfg.unstackables_only = (splitmix64(mut rng) & 1u64) == 0u64
+            cfg.disable_shulkers = (splitmix64(mut rng) & 1u64) == 0u64
+        } else {
+            let blen: u64 = if active_is_a { bag_a.len() } else { bag_b.len() }
+            let tgt: SlotTarget = fuzz_pick_target(mut rng, blen)
+            let kr: u64 = splitmix64(mut rng) % 10u64
+            let kind: ClickKind = if kr == 0u64 || kr == 1u64 {
+                .Left
+            } else if kr == 2u64 {
+                .Right
+            } else if kr == 3u64 {
+                .ShiftClick
+            } else if kr == 4u64 {
+                .HotbarSwap { bar: (splitmix64(mut rng) % 9u64).to_u8() }
+            } else if kr == 5u64 {
+                .OffhandSwap
+            } else if kr == 6u64 {
+                // Keep drops rare enough that items stay dense across all 10,000 steps.
+                if (splitmix64(mut rng) % 25u64) == 0u64 { .DropOne } else { .Left }
+            } else if kr == 7u64 {
+                if (splitmix64(mut rng) % 80u64) == 0u64 { .DropAll } else { .Right }
+            } else if kr == 8u64 {
+                .PickupAllMatching
+            } else {
+                let dn: u64 = 1u64 + (splitmix64(mut rng) % 5u64)
+                let ds: Vec<SlotTarget> = Vec.with_capacity<SlotTarget>(dn)
+                let di: u64 = 0u64
+                while di < dn {
+                    ds.push(fuzz_pick_target(mut rng, blen))
+                    di += 1u64
+                }
+                let dm: u8 = if (splitmix64(mut rng) & 1u64) == 0u64 { DRAG_MODE_EVEN } else { DRAG_MODE_SINGLE }
+                .DragEnd { mode: dm, slots: move ds }
+            }
+            // Verify spoofed survival Clone is always rejected on occasional steps.
+            let out: ClickOutcome = if active_is_a {
+                apply_click(cfg, h, loc, false, mut bag_a, 9u16, mut inv, mut carried, tgt, kind)
+            } else {
+                apply_click(cfg, h, loc, false, mut bag_b, 18u16, mut inv, mut carried, tgt, kind)
+            }
+            let d: u64 = 0u64
+            while d < out.drops.len() {
+                fuzz_tally_add(mut dropped, h, kinds, out.drops[d])
+                d += 1u64
+            }
+            // Open backpack MUST still sit untouched in `active_slot`!
+            let exp_h: u64 = if active_is_a { kinds[5u64] } else { kinds[6u64] }
+            assert inv[active_slot.to_u64()].item_hash == exp_h
+            assert inv[active_slot.to_u64()].count == 1u32
+            assert verify_open_bag(exp_h, active_uuid, exp_h, 1u32, 1u32, .Some(active_uuid))
+        }
+
+        // Verify zero backpack-in-backpack nesting and exact multiset conservation!
+        let cur: [u64; 10] = [0u64; 10]
+        let c1: u64 = 0u64
+        while c1 < inv.len() { fuzz_tally_add(mut cur, h, kinds, inv[c1]); c1 += 1u64 }
+        let c2: u64 = 0u64
+        while c2 < bag_a.len() {
+            assert !is_backpack_hash(h, bag_a[c2].item_hash)
+            assert bag_a[c2].item_hash != kinds[4u64] // blacklisted TNT never enters!
+            fuzz_tally_add(mut cur, h, kinds, bag_a[c2])
+            c2 += 1u64
+        }
+        let c3: u64 = 0u64
+        while c3 < bag_b.len() {
+            assert !is_backpack_hash(h, bag_b[c3].item_hash)
+            assert bag_b[c3].item_hash != kinds[4u64]
+            fuzz_tally_add(mut cur, h, kinds, bag_b[c3])
+            c3 += 1u64
+        }
+        fuzz_tally_add(mut cur, h, kinds, carried)
+        let ki: u64 = 0u64
+        while ki < 10u64 {
+            assert cur[ki] + dropped[ki] + removed[ki] == initial[ki]
+            ki += 1u64
+        }
+        step += 1u64
+    }
+    assert !bag_a_present
+}

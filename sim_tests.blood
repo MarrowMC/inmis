@@ -1,0 +1,381 @@
+namespace inmis
+
+// `marrow.SimHost` end-to-end hook integration tests: lifecycle, config
+// persistence, right-click open (main & offhand), `requireArmorTrinketToOpen`,
+// keybind open (chestplate & inventory), two independent backpacks, spoofed
+// `NetC2s`, mid-session `/clear` disappearance (no stale write-back dupe!),
+// `Escape` / leave / death carried-stack refund, death spill, `on_world_load`
+// zero ghost screen, `on_command_exec` perm_level, `on_item_tooltip`, and
+// `on_hud_2d` rendering.
+
+priv fn sim_setup_player(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, mode: u8) {
+    let _eid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_name(sim, pid, "Alex")
+    let vit: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vit.health = 20.0f32
+    vit.max_health = 20.0f32
+    vit.game_mode = mode
+    marrow.sim_set_player_vitals(sim, pid, .Some(vit))
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full("minecraft:item"), [
+        "minecraft:air",
+        "minecraft:diamond",
+        "minecraft:diamond_sword",
+        "minecraft:shulker_box",
+        "inmis:frayed_backpack",
+        "inmis:plated_backpack",
+        "inmis:blazing_backpack",
+        "inmis:endless_backpack",
+        "inmis:ender_pouch",
+    ])
+}
+
+priv fn sim_fire_use(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, item_hash: u64, offhand: bool) needs {
+    marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net
+} {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = pid
+    ev.face = 255u8
+    ev.item_hash = item_hash
+    ev.flags = if offhand { 1u32 << 1u32 } else { 0u32 }
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, ev)
+    on_item_action()
+}
+
+test "simhost_open_store_two_independent_bags_and_spoofed_c2s" {
+    let sim = marrow.sim_new()
+    sim_setup_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let h: CachedHashes = cached_hashes_new()
+    let h_dia: u64 = prim.id_hash_full("minecraft:diamond")
+    let h_sw: u64 = prim.id_hash_full("minecraft:diamond_sword")
+    let h_shulk: u64 = prim.id_hash_full("minecraft:shulker_box")
+    marrow.sim_add_tag(sim, h.tag_shulker_boxes, resource.key_from_bits(h_shulk))
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // Config save/load round-trip.
+        let cfg: Config = config_default()
+        cfg.gui_title_color = "0x224466"
+        cfg.gui_title_rgba = 0x2244_66FFu32
+        cfg.backpacks[0u64].row_width = 4u8
+        cfg.backpacks[0u64].num_rows = 2u8
+        assert config_blacklist_add(mut cfg, "minecraft:bedrock")
+        config_save(cfg)
+        let loaded: Config = config_load()
+        assert loaded.gui_title_rgba == 0x2244_66FFu32
+        assert config_tier_dims(loaded, 0u8) == (4u8, 2u8)
+        assert config_is_blacklisted(loaded, prim.id_hash_full("minecraft:bedrock"))
+        config_save(config_default())
+        on_config_reload()
+
+        // Give two separate frayed backpacks (slot 0 named+dyed, slot 1 plain), diamonds, named sword, shulker.
+        let bp_p: component.ComponentPatch = component.ComponentPatch.new()
+        bp_p.set_key(component.KEY_CUSTOM_NAME, std.bytes.of_str("Alpha").view_of())
+        let dye: [u8; 4] = [0xAAu8, 0x00u8, 0x00u8, 0x00u8]
+        bp_p.set_key(component.KEY_DYED_COLOR, dye)
+        let bp_mid: u32 = marrow.WorldWrite.component_merge(0u32, component.encode_patch(bp_p).view_of())
+        assert bp_mid != 0u32 && bp_mid != META_ID_INVALID
+
+        let sw_p: component.ComponentPatch = component.ComponentPatch.new()
+        sw_p.set_key(component.KEY_CUSTOM_NAME, std.bytes.of_str("Sting").view_of())
+        let sw_mid: u32 = marrow.WorldWrite.component_merge(0u32, component.encode_patch(sw_p).view_of())
+
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h.tiers[1u64], 1u32, bp_mid))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_stack_handle(h.tiers[1u64], 1u32, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, make_stack_handle(h_dia, 10u32, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, make_stack_handle(h_sw, 1u32, sw_mid))
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, make_stack_handle(h_shulk, 1u32, 0u32))
+        marrow.sim_set_player_selected_slot(sim, 1u64, 0u32)
+
+        // Right-click slot 0 opens bag A (rev = 1) and preserves custom_name + dyed_color!
+        sim_fire_use(sim, 1u32, h.tiers[1u64], false)
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == BACKPACK_SCREEN_ID.to_u32()
+        on_net_s2c()
+        on_hud_2d()
+
+        let sh_a0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let mid_a0: u32 = (sh_a0.aux_val & 0xFFFF_FFFFu64).to_u32()
+        let nb: [u8; 16] = [0u8; 16]
+        assert marrow.WorldRead.component_read(mid_a0, prim.id_hash_full(component.KEY_CUSTOM_NAME), mut nb) == 5i64
+        assert marrow.WorldRead.component_read(mid_a0, prim.id_hash_full(component.KEY_DYED_COLOR), mut nb) == 4i64
+
+        // Spoofed C2S: sender_id = 0, wrong screen_rev, locked slot 0, survival Clone, shulker, bag-in-bag, garbage.
+        let p_ok_shift: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 2u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 0u32, p_ok_shift.view_of())
+        let p_stale: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 999u32, target: .Player { slot: 2u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_stale.view_of())
+        let p_lock: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 0u16 }, kind: .DropAll })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_lock.view_of())
+        let p_lock_num: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 0u16 }, kind: .HotbarSwap { bar: 0u8 } })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_lock_num.view_of())
+        let p_clone: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 2u16 }, kind: .Clone })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_clone.view_of())
+        let p_shulk: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 4u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_shulk.view_of())
+        let p_nest: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 1u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_nest.view_of())
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        on_net_c2s()
+
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == h.tiers[1u64]
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).key.bits == h.tiers[1u64]
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 10i64
+        assert marrow.WorldRead.player_slot_get(1u32, 4u16).key.bits == h_shulk
+
+        // Shift-click diamonds & named sword into bag A.
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_ok_shift.view_of())
+        let p_sw: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 3u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_sw.view_of())
+        on_net_c2s()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 3u16))
+
+        // Close bag A, open bag B (slot 1): must be completely empty with a DISTINCT UUID!
+        let p_close: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 1u32 })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_close.view_of())
+        on_net_c2s()
+
+        marrow.sim_set_player_selected_slot(sim, 1u64, 1u32)
+        sim_fire_use(sim, 1u32, h.tiers[1u64], false)
+        let mid_a: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        let mid_b: u32 = (marrow.WorldRead.player_slot_get(1u32, 1u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        let da_opt: Option<BagData> = read_bag_data_from_meta(mid_a, h.comp_backpack)
+        let db_opt: Option<BagData> = read_bag_data_from_meta(mid_b, h.comp_backpack)
+        assert da_opt.is_some() && db_opt.is_some()
+        let da: BagData = da_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
+        let db: BagData = db_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
+        assert da.uuid != db.uuid
+        assert da.entries.len() == 2u64
+        assert db.entries.len() == 0u64
+
+        // Re-open bag A (rev = 3), shift-click sword back out, verify custom_name "Sting" survived!
+        marrow.sim_set_player_selected_slot(sim, 1u64, 0u32)
+        sim_fire_use(sim, 1u32, h.tiers[1u64], false)
+        let p_take_sw: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 3u32, target: .Bag { index: 1u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_take_sw.view_of())
+        on_net_c2s()
+        // Reverse quick-move places sword in hotbar slot 8.
+        let sw_out: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 8u16)
+        assert sw_out.key.bits == h_sw && sw_out.amount == 1i64
+        let sw_out_mid: u32 = (sw_out.aux_val & 0xFFFF_FFFFu64).to_u32()
+        assert marrow.WorldRead.component_read(sw_out_mid, prim.id_hash_full(component.KEY_CUSTOM_NAME), mut nb) == 5i64
+
+        // Pick up diamonds onto cursor, then simulate `/clear` removing bag A mid-session!
+        let p_pick: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 3u32, target: .Bag { index: 0u16 }, kind: .Left })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_pick.view_of())
+        on_net_c2s()
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        let p_put: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 3u32, target: .Bag { index: 0u16 }, kind: .Left })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_put.view_of())
+        on_net_c2s()
+        // Slot 0 MUST remain empty (never wrote stale bag back!), and 10 diamonds refunded to slot 2!
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).key.bits == h_dia
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 10i64
+
+        // `on_world_load` clears all session-only UI (no ghost screen).
+        on_world_load()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_require_equipped_offhand_chestplate_death_spill_and_commands" {
+    let sim = marrow.sim_new()
+    sim_setup_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let h: CachedHashes = cached_hashes_new()
+    let h_dia: u64 = prim.id_hash_full("minecraft:diamond")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // Non-op command denied, op command accepted.
+        let cev: marrow.EventContext = marrow.event_context_empty()
+        cev.player_id = 1u32
+        cev.flags = 0u32
+        marrow.sim_set_event_context(sim, cev)
+        marrow.sim_set_command_text(sim, "inmis set requireArmorTrinketToOpen true")
+        on_command_exec()
+
+        assert marrow.WorldWrite.set_player_slot(1u32, SLOT_OFFHAND, make_stack_handle(h.tiers[1u64], 1u32, 0u32))
+        // Still false -> offhand right-click opens!
+        sim_fire_use(sim, 1u32, h.tiers[1u64], true)
+        assert marrow.Ui.gui_screen_open()
+        let p_cl: Vec<u8> = encode_c2s(.ScreenClose { screen_rev: 1u32 })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_cl.view_of())
+        on_net_c2s()
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+
+        // Now op sets requireArmorTrinketToOpen = true and spillArmorBackpacksOnDeath = true.
+        cev.flags = 2u32
+        marrow.sim_set_event_context(sim, cev)
+        marrow.sim_set_command_text(sim, "inmis set requireArmorTrinketToOpen true")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "inmis set spillArmorBackpacksOnDeath true")
+        on_command_exec()
+
+        // Offhand right-click no longer opens.
+        sim_fire_use(sim, 1u32, h.tiers[1u64], true)
+        assert !marrow.Ui.gui_screen_open()
+
+        // Equip plated backpack in chestplate slot 38 -> keybind opens it!
+        assert marrow.WorldWrite.set_player_slot(1u32, SLOT_CHESTPLATE, make_stack_handle(h.tiers[2u64], 1u32, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h_dia, 7u32, 0u32))
+        let p_kb: Vec<u8> = encode_c2s(.OpenKeybind)
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_kb.view_of())
+        on_net_c2s()
+        assert marrow.Ui.gui_screen_open()
+
+        // Store 7 diamonds into the worn chestplate backpack (rev = 2).
+        let p_sh: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 2u32, target: .Player { slot: 0u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_sh.view_of())
+        on_net_c2s()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+
+        // Die with keep_inventory = false -> chestplate backpack spills 7 diamonds + wiped empty backpack; offhand untouched!
+        let dev: marrow.PlayerDeathEvent = marrow.PlayerDeathEvent {
+            player_id: 1u32
+            dim: 0i32
+            pos: marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 3.0f64 }
+            damage_type_hash: prim.id_hash_full("minecraft:fall")
+            attacker: ai.ENTITY_NULL
+            direct: ai.ENTITY_NULL
+            is_direct: false
+            is_projectile: false
+            keep_inventory: false
+        }
+        on_player_death(dev)
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, SLOT_CHESTPLATE))
+        assert marrow.WorldRead.player_slot_get(1u32, SLOT_OFFHAND).key.bits == h.tiers[1u64]
+        let drops: Vec<marrow.SimDroppedItemEx> = marrow.sim_dropped_items_ex(sim)
+        assert drops.len() == 2u64
+        assert drops[0u64].stack.key.bits == h_dia && drops[0u64].stack.amount == 7i64
+        assert drops[1u64].stack.key.bits == h.tiers[2u64] && drops[1u64].stack.amount == 1i64
+        assert (drops[1u64].stack.aux_val & 0xFFFF_FFFFu64) == 0u64 // wiped!
+
+        // Dead player spoofed OpenKeybind is rejected.
+        let dead_v: marrow.PlayerVitals = marrow.player_vitals_empty()
+        dead_v.health = 0.0f32
+        dead_v.max_health = 20.0f32
+        dead_v.game_mode = marrow.GAME_MODE_SURVIVAL
+        marrow.sim_set_player_vitals(sim, 1u32, .Some(dead_v))
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_kb.view_of())
+        on_net_c2s()
+        assert !marrow.Ui.gui_screen_open()
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_tooltip_keybind_leave_refund_uuid_swap_and_config_ui" {
+    let sim = marrow.sim_new()
+    sim_setup_player(sim, 1u32, marrow.GAME_MODE_SURVIVAL)
+    let h: CachedHashes = cached_hashes_new()
+    let h_dia: u64 = prim.id_hash_full("minecraft:diamond")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        // Put a blazing backpack in slot 0 and 16 diamonds in slot 1.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h.tiers[5u64], 1u32, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_stack_handle(h_dia, 16u32, 0u32))
+
+        // Trigger keybind_just_pressed via SimHost client tick.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_keybind(mut st, h.keybind_open, true)
+        })
+        on_client_tick()
+        on_input()
+
+        // Open via C2S and shift-click 16 diamonds in.
+        let p_kb: Vec<u8> = encode_c2s(.OpenKeybind)
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_kb.view_of())
+        on_net_c2s()
+        assert marrow.Ui.gui_screen_open()
+        let p_sh: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Player { slot: 1u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_sh.view_of())
+        on_net_c2s()
+
+        // Pick up 16 diamonds onto cursor, then disconnect -> refunded to slot 1!
+        let p_pk: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 1u32, target: .Bag { index: 0u16 }, kind: .Left })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_pk.view_of())
+        on_net_c2s()
+        let lev: marrow.EventContext = marrow.event_context_empty()
+        lev.player_id = 1u32
+        marrow.sim_set_event_context(sim, lev)
+        on_player_leave()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 16i64
+
+        // Re-open (rev = 2), put diamonds back, then replace slot 0 with a DIFFERENT-UUID blazing backpack!
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_kb.view_of())
+        on_net_c2s()
+        let p_sh2: Vec<u8> = encode_c2s(.SlotClick { screen_rev: 2u32, target: .Player { slot: 1u16 }, kind: .ShiftClick })
+        marrow.sim_push_packet(sim, h.chan_c2s, 1u32, p_sh2.view_of())
+        on_net_c2s()
+        let filled_mid: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+
+        // Exercise HOOK_ITEM_TOOLTIP (normal and Shift grid) on the filled blazing backpack.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let tc: marrow.TooltipContext = marrow.tooltip_context_empty()
+            tc.kind = marrow.TOOLTIP_KIND_LINES
+            tc.item_hash = h.tiers[5u64]
+            tc.meta_id = filled_mid
+            tc.count = 1u32
+            tc.flags = 0u32
+            marrow.sim_set_tooltip_context(mut st, .Some(tc))
+        })
+        on_item_tooltip()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let tc: marrow.TooltipContext = marrow.tooltip_context_empty()
+            tc.kind = marrow.TOOLTIP_KIND_LINES
+            tc.item_hash = h.tiers[5u64]
+            tc.meta_id = filled_mid
+            tc.count = 1u32
+            tc.flags = marrow.TOOLTIP_FLAG_SHIFT
+            marrow.sim_set_tooltip_context(mut st, .Some(tc))
+        })
+        on_item_tooltip()
+
+        // Swap in a different-UUID blazing backpack and tick server -> session auto-closes without overwriting!
+        let rng: u64 = 4242u64
+        let other_u: BagUuid = next_bag_uuid(mut rng, 9u64, 9u64)
+        let empty_slots: Vec<BagStack> = bag_stacks_empty(54u64)
+        let other_ov_opt: Option<Vec<u8>> = encode_bag_overlay_mcp1(other_u, empty_slots.view_of())
+        assert other_ov_opt.is_some()
+        let other_ov: Vec<u8> = other_ov_opt.unwrap_or(Vec.new<u8>())
+        let other_mid: u32 = marrow.WorldWrite.component_merge(0u32, other_ov.view_of())
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(h.tiers[5u64], 1u32, other_mid))
+        on_server_tick()
+        // The replacement bag MUST still have its own empty UUID (not overwritten with 16 diamonds!).
+        let after_mid: u32 = (marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        assert after_mid == other_mid
+        let after_opt: Option<BagData> = read_bag_data_from_meta(after_mid, h.comp_backpack)
+        assert after_opt.is_some()
+        let after_d: BagData = after_opt.unwrap_or(BagData { uuid: bag_uuid_zero(), entries: Vec.new<BagSlotEntry>() })
+        assert after_d.uuid == other_u && after_d.entries.is_empty()
+
+        // Exercise /inmis config client command + render both tabs.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        let cev: marrow.EventContext = marrow.event_context_empty()
+        cev.player_id = 1u32
+        marrow.sim_set_event_context(sim, cev)
+        marrow.sim_set_command_text(sim, "inmis config")
+        on_client_command()
+        if marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32() {
+            on_hud_2d()
+        }
+
+        // Player join hook runs cleanly.
+        on_player_join()
+        on_world_load()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

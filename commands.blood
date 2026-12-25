@@ -1,0 +1,217 @@
+namespace inmis
+
+// `/inmis` client and server command parsing and execution.
+// All server-mutating subcommands strictly require `perm_level >= 2`.
+
+/// Minimum operator permission level required for `/inmis` config mutations.
+pub const CMD_OP_PERM_LEVEL: u8 = 2u8
+
+/// Maximum command text length processed by `/inmis`.
+pub const CMD_MAX_BYTES: u64 = 512u64
+
+/// Result of executing a server-side `/inmis` command.
+pub struct CommandReply {
+    /// Whether the command mutated `Config` and should be saved + synced S2C.
+    pub save_and_sync: bool
+    /// Whether the caller should reload `Config` from disk and sync S2C.
+    pub reload: bool
+    /// Whether the command is a client-only `/inmis config` request (ignored on server).
+    pub is_client_config: bool
+    /// Human-readable reply message (empty when nothing to send).
+    pub message: str
+}
+
+/// Returns `true` when `raw` (with or without a leading `/`) invokes `/inmis`.
+pub fn is_inmis_command(raw: str) -> bool {
+    let s: str = raw.trim()
+    if s.starts_with("/") {
+        s = s[1u64..s.len()].trim()
+    }
+    s == "inmis" || s.starts_with("inmis ")
+}
+
+priv fn split_words(raw: str) -> Vec<str> {
+    let s: str = raw.trim()
+    if s.starts_with("/") {
+        s = s[1u64..s.len()].trim()
+    }
+    let parts: Vec<str> = s.split(" ")
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let w: str = parts[i].trim()
+        if !w.is_empty() {
+            out.push(move w)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `raw` is `/inmis config` (handled on the client to open the config screen).
+pub fn is_inmis_config_command(raw: str) -> bool {
+    if raw.len() > CMD_MAX_BYTES {
+        return false
+    }
+    let ws: Vec<str> = split_words(raw)
+    ws.len() == 2u64 && ws[0u64] == "inmis" && ws[1u64] == "config"
+}
+
+priv fn reply_msg(msg: str) -> CommandReply {
+    CommandReply { save_and_sync: false, reload: false, is_client_config: false, message: msg.clone() }
+}
+
+priv fn reply_saved(msg: str) -> CommandReply {
+    CommandReply { save_and_sync: true, reload: false, is_client_config: false, message: msg.clone() }
+}
+
+priv fn apply_set_key(mut cfg: Config, key: str, val: str) -> CommandReply {
+    if key == "guiTitleColor" || key == "gui_title_color" {
+        let .Some(rgba) = parse_gui_title_color(val) else {
+            return reply_msg("[Inmis] Invalid color '$val' (expected 0xRRGGBB or #RRGGBB).")
+        }
+        cfg.gui_title_color = val.trim()
+        cfg.gui_title_rgba = rgba
+        return reply_saved("[Inmis] Set guiTitleColor = ${cfg.gui_title_color}")
+    }
+    let .Some(b) = parse_bool_str(val) else {
+        return reply_msg("[Inmis] Invalid boolean '$val' for '$key' (expected true or false).")
+    }
+    let bs: str = if b { "true" } else { "false" }
+    if key == "unstackablesOnly" || key == "unstackables_only" {
+        cfg.unstackables_only = b
+        reply_saved("[Inmis] Set unstackablesOnly = $bs")
+    } else if key == "disableShulkers" || key == "disable_shulkers" {
+        cfg.disable_shulkers = b
+        reply_saved("[Inmis] Set disableShulkers = $bs")
+    } else if key == "playSound" || key == "play_sound" {
+        cfg.play_sound = b
+        reply_saved("[Inmis] Set playSound = $bs")
+    } else if key == "requireArmorTrinketToOpen" || key == "require_armor_trinket_to_open" {
+        cfg.require_armor_trinket_to_open = b
+        reply_saved("[Inmis] Set requireArmorTrinketToOpen = $bs")
+    } else if key == "allowBackpacksInChestplate" || key == "allow_backpacks_in_chestplate" {
+        cfg.allow_backpacks_in_chestplate = b
+        reply_saved("[Inmis] Set allowBackpacksInChestplate = $bs")
+    } else if key == "enableTrinketCompatibility" || key == "enable_trinket_compatibility" {
+        cfg.enable_trinket_compatibility = b
+        reply_saved("[Inmis] Set enableTrinketCompatibility = $bs")
+    } else if key == "spillArmorBackpacksOnDeath" || key == "spill_armor_backpacks_on_death" {
+        cfg.spill_armor_backpacks_on_death = b
+        reply_saved("[Inmis] Set spillArmorBackpacksOnDeath = $bs")
+    } else if key == "spillMainBackpacksOnDeath" || key == "spill_main_backpacks_on_death" {
+        cfg.spill_main_backpacks_on_death = b
+        reply_saved("[Inmis] Set spillMainBackpacksOnDeath = $bs")
+    } else if key == "trinketRendering" || key == "trinket_rendering" {
+        cfg.trinket_rendering = b
+        reply_saved("[Inmis] Set trinketRendering = $bs")
+    } else {
+        reply_msg("[Inmis] Unknown config key '$key'.")
+    }
+}
+
+/// Evaluates a server-side `/inmis` command against `cfg` with `perm_level` (`0..=4`).
+pub fn eval_inmis_command(mut cfg: Config, raw: str, perm_level: u8) -> CommandReply {
+    if raw.len() > CMD_MAX_BYTES {
+        return reply_msg("[Inmis] Command too long.")
+    }
+    let ws: Vec<str> = split_words(raw)
+    if ws.len() == 0u64 || ws[0u64] != "inmis" {
+        return reply_msg("")
+    }
+    if ws.len() == 1u64 || ws[1u64] == "help" {
+        return reply_msg("[Inmis] Commands: /inmis config | get | set <key> <val> | tier <name> <cols> <rows> [sound] | blacklist <add|remove|list|clear> [id] | reload | reset")
+    }
+    let sub: str = ws[1u64].clone()
+    if sub == "config" {
+        return CommandReply { save_and_sync: false, reload: false, is_client_config: true, message: "" }
+    }
+    if sub == "get" {
+        let uo: str = if cfg.unstackables_only { "true" } else { "false" }
+        let ds: str = if cfg.disable_shulkers { "true" } else { "false" }
+        let ps: str = if cfg.play_sound { "true" } else { "false" }
+        let req: str = if cfg.require_armor_trinket_to_open { "true" } else { "false" }
+        let ch: str = if cfg.allow_backpacks_in_chestplate { "true" } else { "false" }
+        let sa: str = if cfg.spill_armor_backpacks_on_death { "true" } else { "false" }
+        let sm: str = if cfg.spill_main_backpacks_on_death { "true" } else { "false" }
+        let bln: u64 = cfg.blacklist.len()
+        return reply_msg("[Inmis] unstackablesOnly=$uo disableShulkers=$ds playSound=$ps requireArmorTrinketToOpen=$req allowBackpacksInChestplate=$ch spillArmor=$sa spillMain=$sm guiTitleColor=${cfg.gui_title_color} blacklist=$bln")
+    }
+    if sub == "blacklist" && ws.len() >= 3u64 && ws[2u64] == "list" {
+        if cfg.blacklist.is_empty() {
+            return reply_msg("[Inmis] Blacklist is empty.")
+        }
+        let csv: str = config_blacklist_csv(cfg)
+        return reply_msg("[Inmis] Blacklist: $csv")
+    }
+
+    // All remaining subcommands mutate server config and require operator level >= 2.
+    if perm_level < CMD_OP_PERM_LEVEL {
+        return reply_msg("[Inmis] Permission denied (requires operator level 2).")
+    }
+
+    if sub == "set" {
+        if ws.len() != 4u64 {
+            return reply_msg("[Inmis] Usage: /inmis set <key> <value>")
+        }
+        return apply_set_key(mut cfg, ws[2u64], ws[3u64])
+    }
+    if sub == "tier" {
+        if ws.len() != 5u64 && ws.len() != 6u64 {
+            return reply_msg("[Inmis] Usage: /inmis tier <name> <cols> <rows> [openSound]")
+        }
+        let .Some(tidx) = tier_index_by_name(ws[2u64]) else {
+            return reply_msg("[Inmis] Unknown tier '${ws[2u64]}'.")
+        }
+        let rw_opt: Option<u64> = try std.num.parse_u64(ws[3u64])
+        let .Some(rw) = rw_opt else {
+            return reply_msg("[Inmis] Invalid column count '${ws[3u64]}'.")
+        }
+        let rh_opt: Option<u64> = try std.num.parse_u64(ws[4u64])
+        let .Some(rh) = rh_opt else {
+            return reply_msg("[Inmis] Invalid row count '${ws[4u64]}'.")
+        }
+        if rw < 1u64 || rw > MAX_ROW_WIDTH.to_u64() || rh < 1u64 || rh > MAX_NUM_ROWS.to_u64() || rw * rh > MAX_BAG_SLOTS {
+            return reply_msg("[Inmis] Tier dimensions must be 1..=18 x 1..=14 with at most 256 slots.")
+        }
+        let i: u64 = tidx.to_u64()
+        cfg.backpacks[i].row_width = rw.to_u8()
+        cfg.backpacks[i].num_rows = rh.to_u8()
+        if ws.len() == 6u64 {
+            let .Some(snd) = normalize_resource_id(ws[5u64]) else {
+                return reply_msg("[Inmis] Invalid sound ID '${ws[5u64]}'.")
+            }
+            cfg.backpacks[i].open_sound_hash = prim.id_hash_full(snd)
+            cfg.backpacks[i].open_sound = move snd
+        }
+        return reply_saved("[Inmis] Set tier ${ws[2u64]} = ${rw}x${rh}")
+    }
+    if sub == "blacklist" {
+        if ws.len() == 3u64 && ws[2u64] == "clear" {
+            cfg.blacklist.clear()
+            cfg.blacklist_hashes.clear()
+            return reply_saved("[Inmis] Cleared blacklist.")
+        }
+        if ws.len() == 4u64 && ws[2u64] == "add" {
+            if config_blacklist_add(mut cfg, ws[3u64]) {
+                return reply_saved("[Inmis] Added '${ws[3u64]}' to blacklist.")
+            }
+            return reply_msg("[Inmis] Could not add '${ws[3u64]}' (invalid, duplicate, or full).")
+        }
+        if ws.len() == 4u64 && ws[2u64] == "remove" {
+            if config_blacklist_remove(mut cfg, ws[3u64]) {
+                return reply_saved("[Inmis] Removed '${ws[3u64]}' from blacklist.")
+            }
+            return reply_msg("[Inmis] '${ws[3u64]}' was not in the blacklist.")
+        }
+        return reply_msg("[Inmis] Usage: /inmis blacklist <add|remove|list|clear> [item_id]")
+    }
+    if sub == "reload" {
+        return CommandReply { save_and_sync: false, reload: true, is_client_config: false, message: "[Inmis] Reloaded config." }
+    }
+    if sub == "reset" {
+        cfg = config_default()
+        return reply_saved("[Inmis] Reset config to defaults.")
+    }
+    reply_msg("[Inmis] Unknown subcommand '$sub'. Try /inmis help.")
+}

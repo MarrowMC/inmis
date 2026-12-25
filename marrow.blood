@@ -1,0 +1,34 @@
+// Unofficial Marrow port of Draylar/inmis (2.8.1, MIT).
+// Not made by, endorsed by, or affiliated with Draylar or upstream contributors.
+Mod {
+    id: "inmis"
+    name: "Inmis (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC contributors"]
+    repo: "https://github.com/MarrowMC/inmis"
+    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Input,
+        .Hud2d,
+        .ItemTooltip,
+        .PlayerJoin,
+        .PlayerLeave,
+        .PlayerDeath,
+        .ItemAction,
+        .NetC2s,
+        .NetS2c,
+        .WorldLoad,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+    ]
+    deps: []
+}

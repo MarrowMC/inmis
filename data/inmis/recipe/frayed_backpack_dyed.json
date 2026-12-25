@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_dye",
+  "group": "dyed_backpack",
+  "target": "inmis:frayed_backpack",
+  "dye": "#minecraft:dyes",
+  "result": {
+    "id": "inmis:frayed_backpack"
+  }
+}

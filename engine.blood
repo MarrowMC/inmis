@@ -1,0 +1,1070 @@
+namespace inmis
+
+// Pure, server-authoritative backpack container state machine and anti-dupe
+// engine. Zero I/O, zero global state, strictly atomic: every rejected or
+// oversized click leaves `bag`, `inv`, and `carried` completely unchanged.
+
+/// Drag-distribution mode: LMB even split across visited slots.
+pub const DRAG_MODE_EVEN: u8 = 1u8
+/// Drag-distribution mode: RMB place one item per visited slot.
+pub const DRAG_MODE_SINGLE: u8 = 2u8
+/// Drag-distribution mode: MMB creative-only full-stack clone per visited slot.
+pub const DRAG_MODE_CREATIVE: u8 = 3u8
+
+/// Maximum slots allowed in a single `ClickKind.DragEnd` gesture.
+pub const MAX_DRAG_SLOTS: u64 = 256u64
+
+/// Authoritative location of an open backpack on a player.
+@derive(Copy, Eq)
+pub enum BagLocation {
+    /// Vanilla player inventory slot (`0..=8` hotbar, `9..=35` main, `36..=39` armor, `40` offhand).
+    PlayerSlot {
+        /// Zero-based `Inventory` slot index (`0..=40`).
+        pub slot: u16
+    }
+    /// `accessories.api.v1` equipped primary slot (ready for `GAP-INMIS-03`).
+    Accessory {
+        /// `xxh64(slot_name, 0)` (for example `xxh64("back", 0)`).
+        pub slot_hash: u64
+        /// Zero-based index within the accessory slot type.
+        pub index: u32
+    }
+}
+
+/// Click target inside `BackpackScreen`.
+@derive(Copy, Eq)
+pub enum SlotTarget {
+    /// Slot inside the open backpack (`0..bag.len()`).
+    Bag {
+        /// Zero-based backpack slot index.
+        pub index: u16
+    }
+    /// Slot inside the player's main/hotbar inventory (`0..=35`).
+    Player {
+        /// Zero-based `Inventory` slot index (`0..=35`).
+        pub slot: u16
+    }
+    /// Click on the translucent backdrop outside the panel (drops carried stack).
+    Outside
+}
+
+/// Server-validated container action requested by a client.
+pub enum ClickKind {
+    /// Primary click (pick up, place all, merge, or swap).
+    Left
+    /// Secondary click (split half, place one, or swap).
+    Right
+    /// Shift-click quick-move between backpack and player inventory.
+    ShiftClick
+    /// Number-key swap with hotbar slot `bar` (`0..=8`).
+    HotbarSwap {
+        /// Zero-based hotbar slot (`0..=8`).
+        pub bar: u8
+    }
+    /// Offhand swap (`F`) with player inventory slot `40`.
+    OffhandSwap
+    /// Drop one item (`Q`).
+    DropOne
+    /// Drop the entire stack (`Ctrl+Q`).
+    DropAll
+    /// Creative-only middle-click clone.
+    Clone
+    /// Double-click gather of matching stacks into the cursor (falls back to `Left` when cursor is empty).
+    PickupAllMatching
+    /// Multi-slot drag-paint distribution (`DRAG_MODE_*`).
+    DragEnd {
+        /// Drag mode (`1` even, `2` single, `3` creative).
+        pub mode: u8
+        /// Visited slot targets (deduplicated server-side, capped at `MAX_DRAG_SLOTS`).
+        pub slots: Vec<SlotTarget>
+    }
+}
+
+/// Clones a `ClickKind`.
+pub fn click_kind_clone(k: ClickKind) -> ClickKind {
+    match k {
+        .Left => .Left,
+        .Right => .Right,
+        .ShiftClick => .ShiftClick,
+        .HotbarSwap { bar } => .HotbarSwap { bar: bar },
+        .OffhandSwap => .OffhandSwap,
+        .DropOne => .DropOne,
+        .DropAll => .DropAll,
+        .Clone => .Clone,
+        .PickupAllMatching => .PickupAllMatching,
+        .DragEnd { mode, slots } => {
+            let out: Vec<SlotTarget> = Vec.with_capacity<SlotTarget>(slots.len())
+            let i: u64 = 0u64
+            while i < slots.len() {
+                out.push(slots[i])
+                i += 1u64
+            }
+            .DragEnd { mode: mode, slots: move out }
+        },
+    }
+}
+
+/// Outcome status of `apply_click`.
+@derive(Copy, Eq)
+pub enum ClickStatus {
+    /// Action applied and mutated at least one slot, cursor, or drop.
+    Applied
+    /// Valid action that caused no state change (for example clicking an empty slot with an empty cursor).
+    NoOp
+    /// Action rejected (locked slot, nesting/shulker/blacklist rule, invalid index, or non-creative clone).
+    Rejected
+    /// Action rejected because the resulting `INMB` v1 blob would exceed `MAX_BAG_BLOB_BYTES`.
+    TooLarge
+}
+
+/// Full result returned by `apply_click`.
+pub struct ClickOutcome {
+    /// Outcome status.
+    pub status: ClickStatus
+    /// `true` if any backpack slot changed.
+    pub bag_dirty: bool
+    /// `true` if any player inventory slot (`0..=40`) changed.
+    pub inv_dirty: bool
+    /// `true` if the cursor-carried stack changed.
+    pub carried_dirty: bool
+    /// `true` if a Creative clone produced a backpack that should receive a fresh UUID.
+    pub cloned_backpack: bool
+    /// Stacks to spawn in-world as dropped `ItemEntity`s.
+    pub drops: Vec<BagStack>
+}
+
+priv fn outcome_status(st: ClickStatus) -> ClickOutcome {
+    ClickOutcome {
+        status: st
+        bag_dirty: false
+        inv_dirty: false
+        carried_dirty: false
+        cloned_backpack: false
+        drops: Vec.new<BagStack>()
+    }
+}
+
+/// Returns `true` when `player_slot` (`0..=40`) holds the currently open backpack.
+@budget(max_heap_allocs: 0)
+pub fn is_player_slot_locked(loc: BagLocation, player_slot: u16) -> bool {
+    match loc {
+        .PlayerSlot { slot } => slot == player_slot,
+        .Accessory { .. } => false,
+    }
+}
+
+/// Returns `true` when `target` is the locked open-backpack slot.
+@budget(max_heap_allocs: 0)
+pub fn is_target_locked(loc: BagLocation, target: SlotTarget) -> bool {
+    match target {
+        .Player { slot } => is_player_slot_locked(loc, slot),
+        _ => false,
+    }
+}
+
+/// Verifies that the exact expected backpack instance is still present in its tracked slot.
+@budget(max_heap_allocs: 0)
+pub fn verify_open_bag(
+    expected_item_hash: u64,
+    expected_uuid: BagUuid,
+    actual_item_hash: u64,
+    actual_count: u32,
+    actual_meta_id: u32,
+    actual_uuid: Option<BagUuid>,
+) -> bool {
+    if expected_item_hash == 0u64 || bag_uuid_is_zero(expected_uuid) {
+        return false
+    }
+    if actual_item_hash != expected_item_hash || actual_count != 1u32 || actual_meta_id == META_ID_INVALID {
+        return false
+    }
+    match actual_uuid {
+        .Some(u) => u == expected_uuid,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `st` is permitted to be placed inside an Inmis backpack slot.
+/// Enforces: no backpacks (self or nested), `unstackablesOnly`, `disableShulkers`
+/// (both `#minecraft:shulker_boxes` tag flag and 17 vanilla hashes), and `blacklist`
+/// (without upstream's `BlockItem` early-return bypass bug).
+@budget(max_heap_allocs: 0)
+pub fn can_insert_into_bag(cfg: Config, hashes: CachedHashes, st: BagStack) -> bool {
+    if bag_stack_is_empty(st) || !bag_stack_is_valid(st) {
+        return false
+    }
+    if is_backpack_hash(hashes, st.item_hash) {
+        return false
+    }
+    if cfg.unstackables_only && st.max_stack > 1u16 {
+        return false
+    }
+    if cfg.disable_shulkers {
+        let is_shulker: bool = (st.flags & BAG_STACK_FLAG_SHULKER) != 0u16
+            || is_vanilla_shulker_hash(hashes, st.item_hash)
+        if is_shulker {
+            return false
+        }
+    }
+    if config_is_blacklisted(cfg, st.item_hash) {
+        return false
+    }
+    true
+}
+
+/// Zero-alloc variant of `can_insert_into_bag` taking scalar stack fields (for client UI slot darkening).
+@budget(max_heap_allocs: 0)
+pub fn can_insert_fields_into_bag(
+    cfg: Config,
+    hashes: CachedHashes,
+    item_hash: u64,
+    count: u32,
+    max_stack: u16,
+    flags: u16,
+) -> bool {
+    if item_hash == 0u64 || count == 0u32 || count > VANILLA_MAX_STACK || max_stack == 0u16 || max_stack > 99u16 {
+        return false
+    }
+    if is_backpack_hash(hashes, item_hash) {
+        return false
+    }
+    if cfg.unstackables_only && max_stack > 1u16 {
+        return false
+    }
+    if cfg.disable_shulkers && ((flags & BAG_STACK_FLAG_SHULKER) != 0u16 || is_vanilla_shulker_hash(hashes, item_hash)) {
+        return false
+    }
+    !config_is_blacklisted(cfg, item_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn target_in_bounds(target: SlotTarget, bag_len: u64) -> bool {
+    match target {
+        .Bag { index } => index.to_u64() < bag_len,
+        .Player { slot } => slot.to_u64() < PLAYER_MAIN_SLOTS,
+        .Outside => true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn can_place_at(
+    cfg: Config,
+    hashes: CachedHashes,
+    loc: BagLocation,
+    cfg_cap: u16,
+    target: SlotTarget,
+    st: BagStack,
+) -> bool {
+    if !bag_stack_is_valid(st) || bag_stack_is_empty(st) {
+        return false
+    }
+    match target {
+        .Bag { index } => index < cfg_cap && can_insert_into_bag(cfg, hashes, st),
+        .Player { slot } => slot.to_u64() < PLAYER_MAIN_SLOTS && !is_player_slot_locked(loc, slot),
+        .Outside => false,
+    }
+}
+
+priv fn read_target(bag: [BagStack], inv: [BagStack], target: SlotTarget) -> BagStack {
+    match target {
+        .Bag { index } => bag_stack_clone(bag[index.to_u64()]),
+        .Player { slot } => bag_stack_clone(inv[slot.to_u64()]),
+        .Outside => bag_stack_empty(),
+    }
+}
+
+priv fn write_target(
+    mut bag: Vec<BagStack>,
+    mut inv: Vec<BagStack>,
+    target: SlotTarget,
+    move val: BagStack,
+    mut bag_dirty: bool,
+    mut inv_dirty: bool,
+) {
+    match target {
+        .Bag { index } => {
+            bag[index.to_u64()] = move val
+            bag_dirty = true
+        },
+        .Player { slot } => {
+            inv[slot.to_u64()] = move val
+            inv_dirty = true
+        },
+        .Outside => {},
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn insert_into_slot_merge(mut dst: BagStack, mut src: BagStack) -> bool {
+    if bag_stack_is_empty(src) || bag_stack_is_empty(dst) {
+        return false
+    }
+    if !bag_stack_same_item(dst, src) {
+        return false
+    }
+    let cap: u32 = dst.max_stack.to_u32()
+    if dst.count >= cap {
+        return false
+    }
+    let take: u32 = min_u32(cap - dst.count, src.count)
+    if take == 0u32 {
+        return false
+    }
+    dst.count += take
+    if src.count == take {
+        src = bag_stack_empty()
+    } else {
+        src.count -= take
+    }
+    true
+}
+
+priv fn insert_into_slot_empty(mut dst: BagStack, mut src: BagStack) -> bool {
+    if bag_stack_is_empty(src) || !bag_stack_is_empty(dst) {
+        return false
+    }
+    let cap: u32 = src.max_stack.to_u32()
+    let take: u32 = min_u32(cap, src.count)
+    if take == 0u32 {
+        return false
+    }
+    dst = bag_stack_with_count(src, take)
+    if src.count == take {
+        src = bag_stack_empty()
+    } else {
+        src.count -= take
+    }
+    true
+}
+
+/// Inserts `src` into player inventory (`0..35`) in vanilla reverse `quickMove` order:
+/// hotbar `8..0`, then main `35..9`, skipping the locked open-backpack slot.
+priv fn quick_move_to_player(loc: BagLocation, mut inv: Vec<BagStack>, mut src: BagStack) -> bool {
+    let changed: bool = false
+    // Pass 1: merge into existing matching stacks (hotbar 8..0, then main 35..9).
+    let hi: i32 = 8i32
+    while hi >= 0i32 && !bag_stack_is_empty(src) {
+        let s: u16 = hi.to_u16()
+        if !is_player_slot_locked(loc, s) {
+            let cur: BagStack = bag_stack_clone(inv[s.to_u64()])
+            if insert_into_slot_merge(mut cur, mut src) {
+                inv[s.to_u64()] = move cur
+                changed = true
+            }
+        }
+        hi -= 1i32
+    }
+    let mi: i32 = 35i32
+    while mi >= 9i32 && !bag_stack_is_empty(src) {
+        let s: u16 = mi.to_u16()
+        if !is_player_slot_locked(loc, s) {
+            let cur: BagStack = bag_stack_clone(inv[s.to_u64()])
+            if insert_into_slot_merge(mut cur, mut src) {
+                inv[s.to_u64()] = move cur
+                changed = true
+            }
+        }
+        mi -= 1i32
+    }
+    // Pass 2: empty slots (hotbar 8..0, then main 35..9).
+    let he: i32 = 8i32
+    while he >= 0i32 && !bag_stack_is_empty(src) {
+        let s: u16 = he.to_u16()
+        if !is_player_slot_locked(loc, s) {
+            let cur: BagStack = bag_stack_clone(inv[s.to_u64()])
+            if insert_into_slot_empty(mut cur, mut src) {
+                inv[s.to_u64()] = move cur
+                changed = true
+            }
+        }
+        he -= 1i32
+    }
+    let me: i32 = 35i32
+    while me >= 9i32 && !bag_stack_is_empty(src) {
+        let s: u16 = me.to_u16()
+        if !is_player_slot_locked(loc, s) {
+            let cur: BagStack = bag_stack_clone(inv[s.to_u64()])
+            if insert_into_slot_empty(mut cur, mut src) {
+                inv[s.to_u64()] = move cur
+                changed = true
+            }
+        }
+        me -= 1i32
+    }
+    changed
+}
+
+/// Inserts `src` into `bag[0..cfg_cap]` in forward order (merge first, then empty).
+priv fn quick_move_to_bag(mut bag: Vec<BagStack>, cfg_cap: u16, mut src: BagStack) -> bool {
+    let changed: bool = false
+    let lim: u64 = cfg_cap.to_u64()
+    let i: u64 = 0u64
+    while i < lim && !bag_stack_is_empty(src) {
+        let cur: BagStack = bag_stack_clone(bag[i])
+        if insert_into_slot_merge(mut cur, mut src) {
+            bag[i] = move cur
+            changed = true
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < lim && !bag_stack_is_empty(src) {
+        let cur: BagStack = bag_stack_clone(bag[j])
+        if insert_into_slot_empty(mut cur, mut src) {
+            bag[j] = move cur
+            changed = true
+        }
+        j += 1u64
+    }
+    changed
+}
+
+priv fn gather_from_slot(mut slot: BagStack, mut carried: BagStack, allow_full: bool) -> bool {
+    if bag_stack_is_empty(slot) || !bag_stack_same_item(slot, carried) {
+        return false
+    }
+    let is_full: bool = slot.count >= slot.max_stack.to_u32()
+    if is_full != allow_full {
+        return false
+    }
+    let cap: u32 = carried.max_stack.to_u32()
+    if carried.count >= cap {
+        return false
+    }
+    let take: u32 = min_u32(cap - carried.count, slot.count)
+    if take == 0u32 {
+        return false
+    }
+    carried.count += take
+    if slot.count == take {
+        slot = bag_stack_empty()
+    } else {
+        slot.count -= take
+    }
+    true
+}
+
+priv fn apply_left_on_slot(
+    cfg: Config,
+    hashes: CachedHashes,
+    loc: BagLocation,
+    cfg_cap: u16,
+    mut bag: Vec<BagStack>,
+    mut inv: Vec<BagStack>,
+    mut carried: BagStack,
+    target: SlotTarget,
+) -> ClickOutcome {
+    let slot: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+    let se: bool = bag_stack_is_empty(slot)
+    let ce: bool = bag_stack_is_empty(carried)
+    if se && ce {
+        return outcome_status(.NoOp)
+    }
+    if !bag_stack_is_valid(slot) || !bag_stack_is_valid(carried) {
+        return outcome_status(.Rejected)
+    }
+    let bd: bool = false
+    let id: bool = false
+    if se {
+        if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) {
+            return outcome_status(.Rejected)
+        }
+        let take: u32 = min_u32(carried.count, carried.max_stack.to_u32())
+        let placed: BagStack = bag_stack_with_count(carried, take)
+        let rem: u32 = carried.count - take
+        carried = bag_stack_with_count(carried, rem)
+        write_target(mut bag, mut inv, target, move placed, mut bd, mut id)
+        return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+    }
+    if ce {
+        carried = move slot
+        write_target(mut bag, mut inv, target, bag_stack_empty(), mut bd, mut id)
+        return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+    }
+    if bag_stack_same_item(slot, carried) {
+        if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) {
+            return outcome_status(.Rejected)
+        }
+        if !insert_into_slot_merge(mut slot, mut carried) {
+            return outcome_status(.NoOp)
+        }
+        write_target(mut bag, mut inv, target, move slot, mut bd, mut id)
+        return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+    }
+    // Different items: swap.
+    if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) || carried.count > carried.max_stack.to_u32() {
+        return outcome_status(.Rejected)
+    }
+    let old_carried: BagStack = bag_stack_clone(carried)
+    carried = move slot
+    write_target(mut bag, mut inv, target, move old_carried, mut bd, mut id)
+    ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+}
+
+priv fn apply_click_inner(
+    cfg: Config,
+    hashes: CachedHashes,
+    loc: BagLocation,
+    is_creative: bool,
+    mut bag: Vec<BagStack>,
+    cfg_cap: u16,
+    mut inv: Vec<BagStack>,
+    mut carried: BagStack,
+    target: SlotTarget,
+    kind: ClickKind,
+) -> ClickOutcome {
+    if inv.len() != PLAYER_INV_SLOTS || bag.len() > MAX_BAG_SLOTS || cfg_cap.to_u64() > bag.len() {
+        return outcome_status(.Rejected)
+    }
+    if !bag_stack_is_valid(carried) {
+        return outcome_status(.Rejected)
+    }
+
+    // Multi-slot drag-paint operates on its own slot list.
+    if kind is .DragEnd { mode, slots } {
+        if mode != DRAG_MODE_EVEN && mode != DRAG_MODE_SINGLE && mode != DRAG_MODE_CREATIVE {
+            return outcome_status(.Rejected)
+        }
+        if mode == DRAG_MODE_CREATIVE && !is_creative {
+            return outcome_status(.Rejected)
+        }
+        if slots.len() > MAX_DRAG_SLOTS {
+            return outcome_status(.Rejected)
+        }
+        if bag_stack_is_empty(carried) || slots.len() == 0u64 {
+            return outcome_status(.NoOp)
+        }
+        let eligible: Vec<SlotTarget> = Vec.with_capacity<SlotTarget>(slots.len())
+        let i: u64 = 0u64
+        while i < slots.len() {
+            let t: SlotTarget = slots[i]
+            if t != .Outside && target_in_bounds(t, bag.len()) && !is_target_locked(loc, t) {
+                // Deduplicate.
+                let dup: bool = false
+                let d: u64 = 0u64
+                while d < eligible.len() {
+                    if eligible[d] == t {
+                        dup = true
+                        break
+                    }
+                    d += 1u64
+                }
+                if !dup && can_place_at(cfg, hashes, loc, cfg_cap, t, carried) {
+                    let cur: BagStack = read_target(bag.view_of(), inv.view_of(), t)
+                    if bag_stack_is_empty(cur) || (bag_stack_same_item(cur, carried) && cur.count < cur.max_stack.to_u32()) {
+                        eligible.push(t)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if eligible.len() == 0u64 {
+            return outcome_status(.NoOp)
+        }
+        let bd: bool = false
+        let id: bool = false
+        let cd: bool = false
+        if mode == DRAG_MODE_CREATIVE {
+            // Never duplicate backpacks via creative drag (prevents duplicate UUIDs).
+            if is_backpack_hash(hashes, carried.item_hash) {
+                return outcome_status(.Rejected)
+            }
+            let k: u64 = 0u64
+            while k < eligible.len() {
+                let full: BagStack = bag_stack_with_count(carried, carried.max_stack.to_u32())
+                write_target(mut bag, mut inv, eligible[k], move full, mut bd, mut id)
+                k += 1u64
+            }
+            return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: false, cloned_backpack: false, drops: Vec.new<BagStack>() }
+        }
+        let per: u32 = if mode == DRAG_MODE_EVEN {
+            carried.count / eligible.len().to_u32()
+        } else {
+            1u32
+        }
+        if per == 0u32 {
+            return outcome_status(.NoOp)
+        }
+        let k: u64 = 0u64
+        while k < eligible.len() && !bag_stack_is_empty(carried) {
+            let t: SlotTarget = eligible[k]
+            let cur: BagStack = read_target(bag.view_of(), inv.view_of(), t)
+            let cap: u32 = carried.max_stack.to_u32()
+            let cur_cnt: u32 = if bag_stack_is_empty(cur) { 0u32 } else { cur.count }
+            if cur_cnt < cap {
+                let add: u32 = min_u32(min_u32(per, cap - cur_cnt), carried.count)
+                if add > 0u32 {
+                    let next: BagStack = bag_stack_with_count(carried, cur_cnt + add)
+                    let rem: u32 = carried.count - add
+                    carried = bag_stack_with_count(carried, rem)
+                    write_target(mut bag, mut inv, t, move next, mut bd, mut id)
+                    cd = true
+                }
+            }
+            k += 1u64
+        }
+        if !bd && !id && !cd {
+            return outcome_status(.NoOp)
+        }
+        return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: cd, cloned_backpack: false, drops: Vec.new<BagStack>() }
+    }
+
+    if !target_in_bounds(target, bag.len()) || is_target_locked(loc, target) {
+        return outcome_status(.Rejected)
+    }
+
+    if target == .Outside {
+        if bag_stack_is_empty(carried) {
+            return outcome_status(.NoOp)
+        }
+        let drop_all: bool = match kind {
+            .Left => true,
+            .DropAll => true,
+            .Right => false,
+            .DropOne => false,
+            _ => return outcome_status(.Rejected),
+        }
+        let drops: Vec<BagStack> = Vec.with_capacity<BagStack>(1u64)
+        if drop_all || carried.count <= 1u32 {
+            drops.push(bag_stack_clone(carried))
+            carried = bag_stack_empty()
+        } else {
+            drops.push(bag_stack_with_count(carried, 1u32))
+            carried.count -= 1u32
+        }
+        return ClickOutcome { status: .Applied, bag_dirty: false, inv_dirty: false, carried_dirty: true, cloned_backpack: false, drops: move drops }
+    }
+
+    match kind {
+        .Left => apply_left_on_slot(cfg, hashes, loc, cfg_cap, mut bag, mut inv, mut carried, target),
+        .Right => {
+            let slot: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            let se: bool = bag_stack_is_empty(slot)
+            let ce: bool = bag_stack_is_empty(carried)
+            if se && ce {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(slot) {
+                return outcome_status(.Rejected)
+            }
+            let bd: bool = false
+            let id: bool = false
+            if ce {
+                let take: u32 = (slot.count + 1u32) / 2u32
+                let rem: u32 = slot.count - take
+                carried = bag_stack_with_count(slot, take)
+                write_target(mut bag, mut inv, target, bag_stack_with_count(slot, rem), mut bd, mut id)
+                return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+            }
+            if se {
+                if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) {
+                    return outcome_status(.Rejected)
+                }
+                let one: BagStack = bag_stack_with_count(carried, 1u32)
+                let rem: u32 = carried.count - 1u32
+                carried = bag_stack_with_count(carried, rem)
+                write_target(mut bag, mut inv, target, move one, mut bd, mut id)
+                return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+            }
+            if bag_stack_same_item(slot, carried) {
+                if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) {
+                    return outcome_status(.Rejected)
+                }
+                if slot.count >= slot.max_stack.to_u32() {
+                    return outcome_status(.NoOp)
+                }
+                slot.count += 1u32
+                let rem: u32 = carried.count - 1u32
+                carried = bag_stack_with_count(carried, rem)
+                write_target(mut bag, mut inv, target, move slot, mut bd, mut id)
+                return ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+            }
+            if !can_place_at(cfg, hashes, loc, cfg_cap, target, carried) || carried.count > carried.max_stack.to_u32() {
+                return outcome_status(.Rejected)
+            }
+            let old_c: BagStack = bag_stack_clone(carried)
+            carried = move slot
+            write_target(mut bag, mut inv, target, move old_c, mut bd, mut id)
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+        },
+        .ShiftClick => {
+            let src: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            if bag_stack_is_empty(src) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(src) {
+                return outcome_status(.Rejected)
+            }
+            match target {
+                .Bag { index } => {
+                    if !quick_move_to_player(loc, mut inv, mut src) {
+                        return outcome_status(.NoOp)
+                    }
+                    bag[index.to_u64()] = move src
+                    ClickOutcome { status: .Applied, bag_dirty: true, inv_dirty: true, carried_dirty: false, cloned_backpack: false, drops: Vec.new<BagStack>() }
+                },
+                .Player { slot } => {
+                    if !can_insert_into_bag(cfg, hashes, src) {
+                        return outcome_status(.Rejected)
+                    }
+                    if !quick_move_to_bag(mut bag, cfg_cap, mut src) {
+                        return outcome_status(.NoOp)
+                    }
+                    inv[slot.to_u64()] = move src
+                    ClickOutcome { status: .Applied, bag_dirty: true, inv_dirty: true, carried_dirty: false, cloned_backpack: false, drops: Vec.new<BagStack>() }
+                },
+                .Outside => outcome_status(.Rejected),
+            }
+        },
+        .HotbarSwap { bar } => {
+            if bar > 8u8 || !bag_stack_is_empty(carried) {
+                return outcome_status(.Rejected)
+            }
+            let bs: u16 = bar.to_u16()
+            if is_player_slot_locked(loc, bs) {
+                return outcome_status(.Rejected)
+            }
+            if target is .Player { slot } && slot == bs {
+                return outcome_status(.NoOp)
+            }
+            let a: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            let b: BagStack = bag_stack_clone(inv[bs.to_u64()])
+            if bag_stack_is_empty(a) && bag_stack_is_empty(b) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(a) || !bag_stack_is_valid(b) {
+                return outcome_status(.Rejected)
+            }
+            if !bag_stack_is_empty(b) && !can_place_at(cfg, hashes, loc, cfg_cap, target, b) {
+                return outcome_status(.Rejected)
+            }
+            let bd: bool = false
+            let id: bool = true
+            write_target(mut bag, mut inv, target, move b, mut bd, mut id)
+            inv[bs.to_u64()] = move a
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: true, carried_dirty: false, cloned_backpack: false, drops: Vec.new<BagStack>() }
+        },
+        .OffhandSwap => {
+            if !bag_stack_is_empty(carried) || is_player_slot_locked(loc, SLOT_OFFHAND) {
+                return outcome_status(.Rejected)
+            }
+            let a: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            let b: BagStack = bag_stack_clone(inv[SLOT_OFFHAND.to_u64()])
+            if bag_stack_is_empty(a) && bag_stack_is_empty(b) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(a) || !bag_stack_is_valid(b) {
+                return outcome_status(.Rejected)
+            }
+            if !bag_stack_is_empty(b) && !can_place_at(cfg, hashes, loc, cfg_cap, target, b) {
+                return outcome_status(.Rejected)
+            }
+            let bd: bool = false
+            let id: bool = true
+            write_target(mut bag, mut inv, target, move b, mut bd, mut id)
+            inv[SLOT_OFFHAND.to_u64()] = move a
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: true, carried_dirty: false, cloned_backpack: false, drops: Vec.new<BagStack>() }
+        },
+        .DropOne => {
+            if !bag_stack_is_empty(carried) {
+                return outcome_status(.Rejected)
+            }
+            let slot: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            if bag_stack_is_empty(slot) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(slot) {
+                return outcome_status(.Rejected)
+            }
+            let drops: Vec<BagStack> = Vec.with_capacity<BagStack>(1u64)
+            drops.push(bag_stack_with_count(slot, 1u32))
+            let rem: u32 = slot.count - 1u32
+            let bd: bool = false
+            let id: bool = false
+            write_target(mut bag, mut inv, target, bag_stack_with_count(slot, rem), mut bd, mut id)
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: false, cloned_backpack: false, drops: move drops }
+        },
+        .DropAll => {
+            if !bag_stack_is_empty(carried) {
+                return outcome_status(.Rejected)
+            }
+            let slot: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            if bag_stack_is_empty(slot) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(slot) {
+                return outcome_status(.Rejected)
+            }
+            let drops: Vec<BagStack> = Vec.with_capacity<BagStack>(1u64)
+            drops.push(move slot)
+            let bd: bool = false
+            let id: bool = false
+            write_target(mut bag, mut inv, target, bag_stack_empty(), mut bd, mut id)
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: false, cloned_backpack: false, drops: move drops }
+        },
+        .Clone => {
+            if !is_creative || !bag_stack_is_empty(carried) {
+                return outcome_status(.Rejected)
+            }
+            let slot: BagStack = read_target(bag.view_of(), inv.view_of(), target)
+            if bag_stack_is_empty(slot) {
+                return outcome_status(.NoOp)
+            }
+            if !bag_stack_is_valid(slot) {
+                return outcome_status(.Rejected)
+            }
+            let is_bp: bool = is_backpack_hash(hashes, slot.item_hash)
+            carried = bag_stack_with_count(slot, slot.max_stack.to_u32())
+            ClickOutcome { status: .Applied, bag_dirty: false, inv_dirty: false, carried_dirty: true, cloned_backpack: is_bp, drops: Vec.new<BagStack>() }
+        },
+        .PickupAllMatching => {
+            // Rapid (< 250 ms) merge-then-pickup: if cursor is empty, treat as a normal Left click.
+            if bag_stack_is_empty(carried) {
+                return apply_left_on_slot(cfg, hashes, loc, cfg_cap, mut bag, mut inv, mut carried, target)
+            }
+            let cap: u32 = carried.max_stack.to_u32()
+            if carried.count >= cap {
+                return outcome_status(.NoOp)
+            }
+            let bd: bool = false
+            let id: bool = false
+            let pass: u32 = 0u32
+            while pass < 2u32 && carried.count < cap {
+                let allow_full: bool = pass == 1u32
+                let bi: u64 = 0u64
+                while bi < bag.len() && carried.count < cap {
+                    let cur: BagStack = bag_stack_clone(bag[bi])
+                    if gather_from_slot(mut cur, mut carried, allow_full) {
+                        bag[bi] = move cur
+                        bd = true
+                    }
+                    bi += 1u64
+                }
+                let mi: u64 = 9u64
+                while mi < PLAYER_MAIN_SLOTS && carried.count < cap {
+                    if !is_player_slot_locked(loc, mi.to_u16()) {
+                        let cur: BagStack = bag_stack_clone(inv[mi])
+                        if gather_from_slot(mut cur, mut carried, allow_full) {
+                            inv[mi] = move cur
+                            id = true
+                        }
+                    }
+                    mi += 1u64
+                }
+                let hi: u64 = 0u64
+                while hi < 9u64 && carried.count < cap {
+                    if !is_player_slot_locked(loc, hi.to_u16()) {
+                        let cur: BagStack = bag_stack_clone(inv[hi])
+                        if gather_from_slot(mut cur, mut carried, allow_full) {
+                            inv[hi] = move cur
+                            id = true
+                        }
+                    }
+                    hi += 1u64
+                }
+                pass += 1u32
+            }
+            if !bd && !id {
+                return outcome_status(.NoOp)
+            }
+            ClickOutcome { status: .Applied, bag_dirty: bd, inv_dirty: id, carried_dirty: true, cloned_backpack: false, drops: Vec.new<BagStack>() }
+        },
+        .DragEnd { .. } => outcome_status(.Rejected),
+    }
+}
+
+/// Applies one container click atomically. Rolls back `bag`, `inv`, and `carried`
+/// if the resulting `INMB` v1 payload would exceed `MAX_BAG_BLOB_BYTES` (returns `.TooLarge`).
+pub fn apply_click(
+    cfg: Config,
+    hashes: CachedHashes,
+    loc: BagLocation,
+    is_creative: bool,
+    mut bag: Vec<BagStack>,
+    cfg_cap: u16,
+    mut inv: Vec<BagStack>,
+    mut carried: BagStack,
+    target: SlotTarget,
+    kind: ClickKind,
+) -> ClickOutcome {
+    let saved_bag: Vec<BagStack> = bag_stacks_clone(bag.view_of())
+    let saved_inv: Vec<BagStack> = bag_stacks_clone(inv.view_of())
+    let saved_carried: BagStack = bag_stack_clone(carried)
+    let out: ClickOutcome = apply_click_inner(
+        cfg, hashes, loc, is_creative, mut bag, cfg_cap, mut inv, mut carried, target, kind,
+    )
+    if out.status == .Applied && out.bag_dirty {
+        if encoded_bag_size(bag.view_of()).is_none() {
+            bag = move saved_bag
+            inv = move saved_inv
+            carried = move saved_carried
+            return outcome_status(.TooLarge)
+        }
+    }
+    if out.status != .Applied {
+        bag = move saved_bag
+        inv = move saved_inv
+        carried = move saved_carried
+    }
+    out
+}
+
+/// Refunds `carried` into `inv[0..35]` (merge first, then empty hotbar `0..8` then main `9..35`),
+/// never touching the locked open-backpack slot. Returns any overflow stacks to drop in-world.
+/// Always clears `carried` to empty.
+pub fn refund_carried(loc: BagLocation, mut inv: Vec<BagStack>, mut carried: BagStack) -> Vec<BagStack> {
+    let drops: Vec<BagStack> = Vec.new<BagStack>()
+    if bag_stack_is_empty(carried) {
+        carried = bag_stack_empty()
+        return drops
+    }
+    if inv.len() >= PLAYER_MAIN_SLOTS {
+        let i: u64 = 0u64
+        while i < PLAYER_MAIN_SLOTS && !bag_stack_is_empty(carried) {
+            if !is_player_slot_locked(loc, i.to_u16()) {
+                let cur: BagStack = bag_stack_clone(inv[i])
+                if insert_into_slot_merge(mut cur, mut carried) {
+                    inv[i] = move cur
+                }
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < PLAYER_MAIN_SLOTS && !bag_stack_is_empty(carried) {
+            if !is_player_slot_locked(loc, j.to_u16()) {
+                let cur: BagStack = bag_stack_clone(inv[j])
+                if insert_into_slot_empty(mut cur, mut carried) {
+                    inv[j] = move cur
+                }
+            }
+            j += 1u64
+        }
+    }
+    if !bag_stack_is_empty(carried) {
+        drops.push(bag_stack_clone(carried))
+        carried = bag_stack_empty()
+    }
+    drops
+}
+
+/// Target selected when the player presses `key.inmis.open_backpack` (`B`).
+@derive(Copy, Eq)
+pub enum KeybindTarget {
+    /// No backpack or Ender Pouch found.
+    None
+    /// Open the backpack at `loc`.
+    Backpack {
+        /// Location of the selected backpack.
+        pub loc: BagLocation
+    }
+    /// Open the player's Ender Chest via `inmis:ender_pouch` (fallback when no backpack matched).
+    EnderPouch
+}
+
+/// Selects the item to open for `key.inmis.open_backpack` matching exact upstream
+/// `ServerNetworking.java` (2.8.1) priority:
+/// 1. Equipped `accessories` primary `BackpackItem` (when `enableTrinketCompatibility`).
+/// 2. If `!requireArmorTrinketToOpen`: offhand (`40`) -> main (`0..35`) -> armor (`36..39`, when `allowBackpacksInChestplate`).
+///    Else: armor (`36..39`, when `allowBackpacksInChestplate`) only.
+/// 3. Fallback: `inmis:ender_pouch` in `0..40` (or `accessories` when enabled).
+@budget(max_heap_allocs: 0)
+pub fn select_keybind_target(
+    cfg: Config,
+    hashes: CachedHashes,
+    acc_entries: [AccSlotEntry],
+    inv_hashes: [u64],
+) -> KeybindTarget {
+    if cfg.enable_trinket_compatibility {
+        let a: u64 = 0u64
+        while a < acc_entries.len() {
+            let e: AccSlotEntry = acc_entries[a]
+            if !e.cosmetic && e.count == 1u32 && is_backpack_hash(hashes, e.item_hash) {
+                return .Backpack { loc: .Accessory { slot_hash: e.slot_hash, index: e.index } }
+            }
+            a += 1u64
+        }
+    }
+
+    if !cfg.require_armor_trinket_to_open {
+        if inv_hashes.len() > SLOT_OFFHAND.to_u64() && is_backpack_hash(hashes, inv_hashes[SLOT_OFFHAND.to_u64()]) {
+            return .Backpack { loc: .PlayerSlot { slot: SLOT_OFFHAND } }
+        }
+        let m: u64 = 0u64
+        while m < PLAYER_MAIN_SLOTS && m < inv_hashes.len() {
+            if is_backpack_hash(hashes, inv_hashes[m]) {
+                return .Backpack { loc: .PlayerSlot { slot: m.to_u16() } }
+            }
+            m += 1u64
+        }
+    }
+
+    if cfg.allow_backpacks_in_chestplate {
+        let ar: u64 = SLOT_ARMOR_FIRST.to_u64()
+        while ar <= SLOT_ARMOR_LAST.to_u64() && ar < inv_hashes.len() {
+            if is_backpack_hash(hashes, inv_hashes[ar]) {
+                return .Backpack { loc: .PlayerSlot { slot: ar.to_u16() } }
+            }
+            ar += 1u64
+        }
+    }
+
+    if cfg.enable_trinket_compatibility {
+        let a2: u64 = 0u64
+        while a2 < acc_entries.len() {
+            let e: AccSlotEntry = acc_entries[a2]
+            if !e.cosmetic && e.count >= 1u32 && e.item_hash == hashes.ender_pouch {
+                return .EnderPouch
+            }
+            a2 += 1u64
+        }
+    }
+
+    let u: u64 = 0u64
+    while u < PLAYER_INV_SLOTS && u < inv_hashes.len() {
+        if inv_hashes[u] == hashes.ender_pouch {
+            return .EnderPouch
+        }
+        u += 1u64
+    }
+    .None
+}
+
+/// Returns the player inventory slot indices (`0..=40`) whose backpacks should be spilled
+/// on death according to `cfg` and `keep_inventory` (matches upstream `PlayerDropMixin`).
+pub fn plan_death_spill_slots(
+    cfg: Config,
+    hashes: CachedHashes,
+    keep_inventory: bool,
+    inv_hashes: [u64],
+) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    if keep_inventory {
+        return out
+    }
+    if cfg.spill_armor_backpacks_on_death {
+        let ar: u64 = SLOT_ARMOR_FIRST.to_u64()
+        while ar <= SLOT_ARMOR_LAST.to_u64() && ar < inv_hashes.len() {
+            if is_backpack_hash(hashes, inv_hashes[ar]) {
+                out.push(ar.to_u16())
+            }
+            ar += 1u64
+        }
+    }
+    if cfg.spill_main_backpacks_on_death {
+        let m: u64 = 0u64
+        while m < PLAYER_MAIN_SLOTS && m < inv_hashes.len() {
+            if is_backpack_hash(hashes, inv_hashes[m]) {
+                out.push(m.to_u16())
+            }
+            m += 1u64
+        }
+        if inv_hashes.len() > SLOT_OFFHAND.to_u64() && is_backpack_hash(hashes, inv_hashes[SLOT_OFFHAND.to_u64()]) {
+            out.push(SLOT_OFFHAND)
+        }
+    }
+    out
+}

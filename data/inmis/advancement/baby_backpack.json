@@ -1,0 +1,35 @@
+{
+  "display": {
+    "title": {
+      "translate": "inmis.advancement.baby_backpack.title"
+    },
+    "description": {
+      "translate": "inmis.advancement.baby_backpack.description"
+    },
+    "icon": {
+      "id": "inmis:baby_backpack"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": true
+  },
+  "criteria": {
+    "backpack": {
+      "trigger": "minecraft:inventory_changed",
+      "conditions": {
+        "items": [
+          {
+            "items": "inmis:baby_backpack"
+          }
+        ]
+      }
+    }
+  },
+  "parent": "inmis:frayed_backpack",
+  "requirements": [
+    [
+      "backpack"
+    ]
+  ]
+}

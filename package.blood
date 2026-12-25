@@ -1,0 +1,16 @@
+Package {
+    name: "inmis"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "component", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "theme", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] },
+        Dep { name: "marrow", caps: [] },
+    ]
+}
