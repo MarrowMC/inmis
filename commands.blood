@@ -120,7 +120,7 @@ pub fn eval_inmis_command(mut cfg: Config, raw: str, perm_level: u8) -> CommandR
         return reply_msg("")
     }
     if ws.len() == 1u64 || ws[1u64] == "help" {
-        return reply_msg("[Inmis] Commands: /inmis config | get | set <key> <val> | tier <name> <cols> <rows> [sound] | blacklist <add|remove|list|clear> [id] | reload | reset")
+        return reply_msg("[Inmis] Commands: /inmis config | get | set <key> <val> | tier <name> <cols> <rows> [sound] | fireproof <name> <true|false> | blacklist <add|remove|list|clear> [id] | reload | reset")
     }
     let sub: str = ws[1u64].clone()
     if sub == "config" {
@@ -185,6 +185,20 @@ pub fn eval_inmis_command(mut cfg: Config, raw: str, perm_level: u8) -> CommandR
             cfg.backpacks[i].open_sound = move snd
         }
         return reply_saved("[Inmis] Set tier ${ws[2u64]} = ${rw}x${rh}")
+    }
+    if sub == "fireproof" {
+        if ws.len() != 4u64 {
+            return reply_msg("[Inmis] Usage: /inmis fireproof <name> <true|false>")
+        }
+        let .Some(tidx) = tier_index_by_name(ws[2u64]) else {
+            return reply_msg("[Inmis] Unknown tier '${ws[2u64]}'.")
+        }
+        let .Some(bv) = parse_bool_str(ws[3u64]) else {
+            return reply_msg("[Inmis] Invalid boolean '${ws[3u64]}'.")
+        }
+        cfg.backpacks[tidx.to_u64()].is_fire_immune = bv
+        let bs: str = if bv { "true" } else { "false" }
+        return reply_saved("[Inmis] Set tier ${ws[2u64]} isFireImmune = $bs")
     }
     if sub == "blacklist" {
         if ws.len() == 3u64 && ws[2u64] == "clear" {

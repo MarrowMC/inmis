@@ -517,10 +517,13 @@ pub fn render_backpack_screen(
         let hmid: u32 = client_resolve_meta_id(s, hovered_stack)
         let extra: Vec<str> = Vec.new<str>()
         if tier_index_for_hash(hashes, hovered_stack.item_hash) is .Some(htidx) {
-            let hbt: BuiltinTier = builtin_tier(htidx.to_u64())
+            let hfire: bool = config_tier_fire_immune(cfg, htidx)
             let hcap: u16 = config_tier_capacity(cfg, htidx)
-            let parsed: Option<BagData> = read_bag_data_from_meta(hmid, hashes.comp_backpack)
-            extra = build_backpack_summary_lines(parsed, hcap, hbt.fire_immune, hovered_locked, true)
+            let has_native: bool = meta_has_native_container(hmid)
+            let parsed: Option<BagData> = read_bag_data_from_meta(hmid, hashes)
+            // When `minecraft:container` is present, `Ui.item_tooltip_lines` already includes
+            // vanilla's 5-line item summary, so append only locked/fireproof/slot-count lines.
+            extra = build_backpack_summary_lines(parsed, hcap, hfire, hovered_locked, !has_native)
         } else if hovered_stack.item_hash == hashes.ender_pouch {
             let ep: str = i18n_get("tooltip.inmis.ender_pouch", "Opens your Ender Chest")
             extra.push("§7$ep")

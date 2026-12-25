@@ -176,11 +176,15 @@ pub fn emit_backpack_tooltip_grid(bd: BagData, row_width: u8) needs { marrow.Ui 
 }
 
 /// Emits `HOOK_ITEM_TOOLTIP` lines (and optional Shift icon grid) for an Inmis backpack or Ender Pouch.
+/// When `sbt_loaded && has_native_container`, defers the item list and preview grid to
+/// Shulker Box Tooltip (emitting only `Fireproof` and the tier's `X/Y slots used` line).
 pub fn render_inmis_item_tooltip(
     cfg: Config,
     hashes: CachedHashes,
     ctx: marrow.TooltipContext,
-    inmb_bytes: Option<Vec<u8>>,
+    parsed: Option<BagData>,
+    has_native_container: bool,
+    sbt_loaded: bool,
 ) needs { marrow.Ui, marrow.WorldRead, marrow.Assets } {
     if ctx.item_hash == hashes.ender_pouch {
         let txt: str = i18n_get("tooltip.inmis.ender_pouch", "Opens your Ender Chest")
@@ -190,26 +194,27 @@ pub fn render_inmis_item_tooltip(
     let .Some(tidx) = tier_index_for_hash(hashes, ctx.item_hash) else {
         return
     }
-    let bt: BuiltinTier = builtin_tier(tidx.to_u64())
+    let fire_immune: bool = config_tier_fire_immune(cfg, tidx)
     let (rw, rh): (u8, u8) = config_tier_dims(cfg, tidx)
     let cap: u16 = rw.to_u16() * rh.to_u16()
     let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
 
-    let parsed: Option<BagData> = match inmb_bytes {
-        .Some(raw) => decode_bag_data(raw.view_of()),
-        .None => .None,
-    }
     let has_items: bool = match parsed {
         .Some(bd) => bd.entries.len() > 0u64,
         .None => false,
     }
-    let lines: Vec<str> = build_backpack_summary_lines(parsed, cap, bt.fire_immune, false, !shift)
+    let defer_to_sbt: bool = sbt_loaded && has_native_container && has_items
+    if has_native_container && !defer_to_sbt {
+        let _ = marrow.Ui.tooltip_suppress(marrow.TOOLTIP_SUPPRESS_CONTAINER)
+    }
+    let include_items: bool = !shift && !defer_to_sbt
+    let lines: Vec<str> = build_backpack_summary_lines(parsed, cap, fire_immune, false, include_items)
     let i: u64 = 0u64
     while i < lines.len() {
         let _ = marrow.Ui.tooltip_add_line(lines[i], TT_WHITE, marrow.TOOLTIP_STYLE_AFTER_TITLE)
         i += 1u64
     }
-    if has_items {
+    if has_items && !defer_to_sbt {
         if shift {
             if parsed is .Some(bd) {
                 emit_backpack_tooltip_grid(bd, rw)

@@ -183,6 +183,16 @@ pub fn config_tier_capacity(cfg: Config, tier_idx: u8) -> u16 {
     (w.to_u16()) * (h.to_u16())
 }
 
+/// Returns whether `tier_idx` is configured as fire-immune.
+@budget(max_heap_allocs: 0)
+pub fn config_tier_fire_immune(cfg: Config, tier_idx: u8) -> bool {
+    let idx: u64 = tier_idx.to_u64()
+    if idx < cfg.backpacks.len() {
+        return cfg.backpacks[idx].is_fire_immune
+    }
+    tier_idx == 5u8
+}
+
 /// Returns the precomputed `open_sound` hash for `tier_idx`.
 @budget(max_heap_allocs: 0)
 pub fn config_tier_sound_hash(cfg: Config, tier_idx: u8) -> u64 {
@@ -272,14 +282,6 @@ pub fn normalize_resource_id(raw: str) -> Option<str> {
     .Some(move s)
 }
 
-@budget(max_heap_allocs: 0)
-priv fn hex_nibble(b: u8) -> Option<u32> {
-    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
-    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
-    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
-    else { .None }
-}
-
 /// Parses an upstream `guiTitleColor` (`"0x404040"`, `"0X404040"`, `"#404040"`, or decimal `0..=16777215`)
 /// into packed `0xRRGGBBFF`. Returns `.None` on malformed or out-of-range input.
 pub fn parse_gui_title_color(raw: str) -> Option<u32> {
@@ -304,8 +306,8 @@ pub fn parse_gui_title_color(raw: str) -> Option<u32> {
         let val: u32 = 0u32
         let i: u64 = hex_start
         while i < s.len() {
-            let .Some(n) = hex_nibble(s.byte(i)) else { return .None }
-            val = (val << 4u32) | n
+            let .Some(n) = prim.hex_nibble(s.byte(i)) else { return .None }
+            val = (val << 4u32) | n.to_u32()
             i += 1u64
         }
         return .Some((val << 8u32) | 0xFFu32)
@@ -452,6 +454,8 @@ pub fn config_load() -> Config needs { marrow.Save } {
         let kw: str = "backpacks.$nm.rowWidth"
         let kh: str = "backpacks.$nm.numberOfRows"
         let ks: str = "backpacks.$nm.openSound"
+        let kf: str = "backpacks.$nm.isFireImmune"
+        cfg.backpacks[i].is_fire_immune = load_bool(kf, bt.fire_immune)
         let rw_s: str = marrow.Save.cfg_get(kw, "").trim()
         let rh_s: str = marrow.Save.cfg_get(kh, "").trim()
         let rw: u64 = if rw_s.is_empty() { bt.row_width.to_u64() } else { std.num.parse_u64(rw_s) ?? bt.row_width.to_u64() }
@@ -493,6 +497,7 @@ pub fn config_save(cfg: Config) needs { marrow.Save } {
         marrow.Save.cfg_set("backpacks.$nm.rowWidth", "$w")
         marrow.Save.cfg_set("backpacks.$nm.numberOfRows", "$h")
         marrow.Save.cfg_set("backpacks.$nm.openSound", cfg.backpacks[i].open_sound)
+        marrow.Save.cfg_set("backpacks.$nm.isFireImmune", bool_str(cfg.backpacks[i].is_fire_immune))
         i += 1u64
     }
 }
@@ -522,6 +527,7 @@ pub fn config_apply_server_sync(mut client_cfg: Config, srv: Config) {
         client_cfg.backpacks[t].row_width = srv.backpacks[t].row_width
         client_cfg.backpacks[t].num_rows = srv.backpacks[t].num_rows
         client_cfg.backpacks[t].open_sound_hash = srv.backpacks[t].open_sound_hash
+        client_cfg.backpacks[t].is_fire_immune = srv.backpacks[t].is_fire_immune
         t += 1u64
     }
 }

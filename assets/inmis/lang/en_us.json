@@ -39,7 +39,6 @@
   "tooltip.inmis.ender_pouch": "Opens your Ender Chest",
   "tooltip.inmis.fireproof": "Fireproof",
   "message.inmis.too_large": "Backpack data limit reached; item not inserted.",
-  "message.inmis.ender_pouch_blocked": "Ender Pouch awaits Marrow Ender Chest menu support.",
   "ui.inmis.config.title": "Inmis Config",
   "ui.inmis.config.tab.general": "General",
   "ui.inmis.config.tab.tiers": "Tiers",

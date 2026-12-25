@@ -1,5 +1,7 @@
 {
-  "type": "minecraft:crafting_shaped",
+  "type": "marrow:custom_crafting",
+  "id": "inmis:plated_backpack",
+  "category": "equipment",
   "pattern": [
     "###",
     "#X#",

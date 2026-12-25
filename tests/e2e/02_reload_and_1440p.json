@@ -2,7 +2,7 @@
   "version": 1,
   "id": "02_reload_and_1440p",
   "title": "Inmis Save/Quit/Reload Persistence & Ultrawide (3440x1440, guiScale 3)",
-  "description": "Relaunches a fresh JVM against the saved inmis_e2e world at 3440x1440 guiScale 3, verifies zero ghost screen, opens the persisted dyed Explorer Pack via B keybind, verifies Excalibur (Sharpness V, damage 120), healing potion, bundle, and 16 diamonds survived, extracts Excalibur, and verifies endless (15x6), baby (3x1), and /inmis config fit with zero clipping.",
+  "description": "Relaunches a fresh JVM against saved inmis_e2e at 3440x1440 guiScale 3, verifies zero ghost screen, Ender Pouch persistence, upgraded Plated Backpack (Explorer Pack) native minecraft:container persistence, Excalibur extraction, endless 15x6, F5 3D worn backpack, and /inmis config.",
   "mods": [
     "inmis"
   ],
@@ -48,8 +48,6 @@
   "world": {
     "name": "inmis_e2e",
     "preset": "superflat",
-    "mode": "survival",
-    "cheats": true,
     "time": 6000,
     "weather": "clear"
   },
@@ -90,6 +88,22 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "cmd",
+        "text": "/execute if items entity @p enderchest.* minecraft:nether_star run say INMIS_OK:reload_ec_star"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if items entity @p enderchest.* minecraft:amethyst_shard run say INMIS_OK:reload_ec_amethyst"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "key",
         "key": "KeyB",
         "action": "tap"
@@ -115,7 +129,7 @@
       "body": {
         "type": "mouse_move",
         "x": 519,
-        "y": 200,
+        "y": 191,
         "space": "gui"
       }
     },
@@ -138,11 +152,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "13_reload_frayed_1440p.png"
+      "save": "17_reload_plated_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "13_reload_frayed_1440p.png",
+      "file": "17_reload_plated_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -152,7 +166,7 @@
       "body": {
         "type": "mouse_move",
         "x": 519,
-        "y": 200,
+        "y": 191,
         "space": "gui"
       }
     },
@@ -185,7 +199,7 @@
       "body": {
         "type": "click",
         "x": 519,
-        "y": 200,
+        "y": 191,
         "button": "left",
         "action": "tap",
         "space": "gui",
@@ -235,7 +249,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 6
+        "ticks": 5
       }
     },
     {
@@ -243,7 +257,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/execute if items entity @p hotbar.* minecraft:diamond_sword[minecraft:damage=120,minecraft:enchantments={\"minecraft:sharpness\":5}] run say INMIS_OK:reload_excalibur_intact"
+        "text": "/execute if items entity @p hotbar.* minecraft:diamond_sword[minecraft:damage=120,minecraft:enchantments={\"minecraft:sharpness\":5},minecraft:custom_name=\"Excalibur\"] run say INMIS_OK:reload_excalibur_intact"
       }
     },
     {
@@ -273,7 +287,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 4
+        "ticks": 3
       }
     },
     {
@@ -325,11 +339,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "14_endless_15x6_1440p.png"
+      "save": "18_endless_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "14_endless_15x6_1440p.png",
+      "file": "18_endless_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -353,15 +367,22 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 4
+        "ticks": 3
       }
     },
     {
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "select_hotbar",
-        "slot": 8
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 12,
+        "dim": 0
       }
     },
     {
@@ -375,37 +396,16 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "click",
-        "x": 573,
-        "y": 240,
-        "button": "right",
-        "action": "tap",
-        "space": "gui",
-        "hold_ticks": 2
+        "type": "key",
+        "key": "F5",
+        "action": "tap"
       }
-    },
-    {
-      "type": "wait_state",
-      "field": "client.marrow_screen_open",
-      "value": true,
-      "timeout_ms": 8000,
-      "poll_ms": 50
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
         "ticks": 5
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "mouse_move",
-        "x": 20,
-        "y": 20,
-        "space": "gui"
       }
     },
     {
@@ -420,11 +420,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "15_baby_3x1_1440p.png"
+      "save": "19_f5_worn_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "15_baby_3x1_1440p.png",
+      "file": "19_f5_worn_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -433,22 +433,31 @@
       "path": "/act",
       "body": {
         "type": "key",
-        "key": "Escape",
+        "key": "F5",
         "action": "tap"
       }
-    },
-    {
-      "type": "wait_state",
-      "field": "client.marrow_screen_open",
-      "value": false,
-      "timeout_ms": 8000,
-      "poll_ms": 50
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 4
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F5",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
       }
     },
     {
@@ -506,36 +515,6 @@
       }
     },
     {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "mouse_move",
-        "x": 20,
-        "y": 20,
-        "space": "gui"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 6
-      }
-    },
-    {
-      "method": "GET",
-      "path": "/screenshot?stage=final",
-      "expect_status": 200,
-      "expect_content_type": "image/png",
-      "save": "16_config_1440p.png"
-    },
-    {
-      "type": "pixel_sanity",
-      "file": "16_config_1440p.png",
-      "max_checker_edges": 0,
-      "reject_blank": true
-    },
-    {
       "type": "click_node",
       "id": "mod:inmis/inmis.cfg.tab.1",
       "button": "left"
@@ -569,11 +548,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "17_config_tiers_1440p.png"
+      "save": "20_config_tiers_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "17_config_tiers_1440p.png",
+      "file": "20_config_tiers_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -597,7 +576,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 4
+        "ticks": 3
       }
     }
   ],

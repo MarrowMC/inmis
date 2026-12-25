@@ -1,0 +1,121 @@
+namespace inmis
+
+// Component-preserving 3x3 shaped backpack upgrade recipe matching for
+// `marrow:custom_crafting` (`.CraftEval`), matching upstream
+// `ShapedRecipeMixin` and the 6 upstream upgrade recipes in `Draylar/inmis` 2.8.1.
+
+/// Matched backpack upgrade recipe result `(dst_tier_idx, dst_item_hash, center_meta_id)`.
+@derive(Copy, Eq)
+pub struct UpgradeMatch {
+    /// Destination built-in tier index (`2..=7`).
+    pub dst_tier_idx: u8
+    /// Destination backpack `xxh64` item ID hash.
+    pub dst_item_hash: u64
+    /// Source backpack `meta_id` from center slot `4`.
+    pub src_meta_id: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cell_is(slots: [marrow.StackHandle], idx: u64, want: u64) -> bool {
+    let sh: marrow.StackHandle = slots[idx]
+    !marrow.stack_handle_is_empty(sh) && sh.key.bits == want
+}
+
+@budget(max_heap_allocs: 0)
+priv fn match_pattern_3x3(slots: [marrow.StackHandle], pat: [u64; 9]) -> bool {
+    if slots.len() != 9u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if !cell_is(slots, i, pat[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Pure, zero-allocation matcher for all 6 Inmis 3x3 backpack upgrade recipes.
+/// Returns `.Some(UpgradeMatch)` only when `recipe_hash` and all 9 cells match
+/// the exact upstream recipe and the center backpack has a valid `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn match_upgrade_recipe(
+    hashes: CachedHashes,
+    recipe_hash: u64,
+    width: u8,
+    height: u8,
+    slots: [marrow.StackHandle],
+) -> Option<UpgradeMatch> {
+    if width != 3u8 || height != 3u8 || slots.len() != 9u64 {
+        return .None
+    }
+    let center: marrow.StackHandle = slots[4u64]
+    if marrow.stack_handle_is_empty(center) {
+        return .None
+    }
+    let src_mid: u32 = (center.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if src_mid == META_ID_INVALID {
+        return .None
+    }
+
+    // 1. plated_backpack: 8 iron_ingot + frayed_backpack
+    if recipe_hash == hashes.tiers[2u64] {
+        let ir: u64 = prim.id_hash_full("minecraft:iron_ingot")
+        let pat: [u64; 9] = [ir, ir, ir, ir, hashes.tiers[1u64], ir, ir, ir, ir]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 2u8, dst_item_hash: hashes.tiers[2u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    // 2. gilded_backpack: 8 gold_ingot + plated_backpack
+    if recipe_hash == hashes.tiers[3u64] {
+        let au: u64 = prim.id_hash_full("minecraft:gold_ingot")
+        let pat: [u64; 9] = [au, au, au, au, hashes.tiers[2u64], au, au, au, au]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 3u8, dst_item_hash: hashes.tiers[3u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    // 3. bejeweled_backpack: 4 diamond (corners) + 4 emerald (edges) + gilded_backpack
+    if recipe_hash == hashes.tiers[4u64] {
+        let di: u64 = prim.id_hash_full("minecraft:diamond")
+        let em: u64 = prim.id_hash_full("minecraft:emerald")
+        let pat: [u64; 9] = [di, em, di, em, hashes.tiers[3u64], em, di, em, di]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 4u8, dst_item_hash: hashes.tiers[4u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    // 4. blazing_backpack: 4 netherite_ingot (corners) + 4 magma_block (edges) + bejeweled_backpack
+    if recipe_hash == hashes.tiers[5u64] {
+        let ne: u64 = prim.id_hash_full("minecraft:netherite_ingot")
+        let mg: u64 = prim.id_hash_full("minecraft:magma_block")
+        let pat: [u64; 9] = [ne, mg, ne, mg, hashes.tiers[4u64], mg, ne, mg, ne]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 5u8, dst_item_hash: hashes.tiers[5u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    // 5. withered_backpack: 1 nether_star (top-center) + 7 soul_sand + bejeweled_backpack
+    if recipe_hash == hashes.tiers[6u64] {
+        let ns: u64 = prim.id_hash_full("minecraft:nether_star")
+        let ss: u64 = prim.id_hash_full("minecraft:soul_sand")
+        let pat: [u64; 9] = [ss, ns, ss, ss, hashes.tiers[4u64], ss, ss, ss, ss]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 6u8, dst_item_hash: hashes.tiers[6u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    // 6. endless_backpack: 1 dragon_head (top-center) + 7 end_stone + withered_backpack
+    if recipe_hash == hashes.tiers[7u64] {
+        let dh: u64 = prim.id_hash_full("minecraft:dragon_head")
+        let es: u64 = prim.id_hash_full("minecraft:end_stone")
+        let pat: [u64; 9] = [es, dh, es, es, hashes.tiers[6u64], es, es, es, es]
+        if match_pattern_3x3(slots, pat) {
+            return .Some(UpgradeMatch { dst_tier_idx: 7u8, dst_item_hash: hashes.tiers[7u64], src_meta_id: src_mid })
+        }
+        return .None
+    }
+    .None
+}
